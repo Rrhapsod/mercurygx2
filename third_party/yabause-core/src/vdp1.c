@@ -632,6 +632,20 @@ void Vdp1FakeDrawCommands(u8 * ram, Vdp1 * regs)
 #ifdef MERCURYGX2_PROBE_PC_TRACE
 extern void mgx_probe_vdp1_draw(void); /* host probe only: command table at draw time */
 #endif
+#ifdef MERCURYGX2_VG_TIMING
+#include <time.h>
+extern unsigned long long mgx_vg_timing[9];
+static void Vdp1DrawTimed(void);
+void Vdp1Draw(void)
+{
+   struct timespec a, b;
+   clock_gettime(CLOCK_MONOTONIC, &a);
+   Vdp1DrawTimed();
+   clock_gettime(CLOCK_MONOTONIC, &b);
+   mgx_vg_timing[8] += (unsigned long long)(b.tv_sec - a.tv_sec) * 1000000000ull + (unsigned long long)(b.tv_nsec - a.tv_nsec);
+}
+#define Vdp1Draw Vdp1DrawTimed
+#endif
 void Vdp1Draw(void) 
 {
    MGX_PROFILE_BEGIN(MGX_PERF_VDP1);
@@ -677,6 +691,9 @@ void Vdp1Draw(void)
 
    MGX_PROFILE_END(MGX_PERF_VDP1);
 }
+#ifdef MERCURYGX2_VG_TIMING
+#undef Vdp1Draw
+#endif
 #ifdef MERCURYGX2_PROBE_PC_TRACE
 int mgx_vdp1_end_pending;
 void mgx_vdp1_end_line(void) {

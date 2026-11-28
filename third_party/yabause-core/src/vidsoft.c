@@ -4674,6 +4674,17 @@ static void VgSnapshotVdp2(MgxVgPacket *pk)
    for (k = 0; k < VG_CRAM_WORDS; ++k) pk->cram[k] = T2ReadLong(Vdp2ColorRam, k * 4);
 #endif
 }
+#ifdef MERCURYGX2_VG_TIMING
+/* Test-only (PPC replay): time of each part of the VDP2 GPU job, in ns:
+ * [0] back/line screens, [1] VDP1 framebuffer copy, [2] sprites, [3..6]
+ * NBG0..3, [7] RBG0. The harness prints them per frame. */
+#include <time.h>
+unsigned long long mgx_vg_timing[9]; /* [8] VDP1 drawing (vdp1.c) */
+static unsigned long long vg_now(void) {struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return (unsigned long long)t.tv_sec*1000000000ull+(unsigned long long)t.tv_nsec;}
+#define VG_T(i, call) do { const unsigned long long t0_ = vg_now(); call; mgx_vg_timing[i] += vg_now() - t0_; } while (0)
+#else
+#define VG_T(i, call) call
+#endif
 /* The layer functions describe the image instead of drawing it. */
 static void VgDescribeLayers(MgxVgPacket *pk)
 {
@@ -4681,12 +4692,12 @@ static void VgDescribeLayers(MgxVgPacket *pk)
    mercury_vg_desc = pk->desc;
    for (L = 0; L < 6; ++L) VgW(VG_HDR(L) + H_KIND, VG_KIND_NONE);
    VgWs(VG_HDR(TITAN_SPRITE) + H_SP_SWE, (Vdp2Regs->SPCTL & 0x10) != 0);
-   VidsoftDrawSprite(Vdp2Regs, sprite_window_mask, vdp1frontframebuffer, Vdp2Ram, MGX_ROWS_VDP1REGS, Vdp2Lines, Vdp2ColorRam);
-   Vdp2DrawNBG0(Vdp2Lines, Vdp2Regs, Vdp2Ram, Vdp2ColorRam, MGX_ROWS_CELLS);
-   Vdp2DrawNBG1(Vdp2Lines, Vdp2Regs, Vdp2Ram, Vdp2ColorRam, MGX_ROWS_CELLS);
-   Vdp2DrawNBG2(Vdp2Lines, Vdp2Regs, Vdp2Ram, Vdp2ColorRam, MGX_ROWS_CELLS);
-   Vdp2DrawNBG3(Vdp2Lines, Vdp2Regs, Vdp2Ram, Vdp2ColorRam, MGX_ROWS_CELLS);
-   Vdp2DrawRBG0(Vdp2Lines, Vdp2Regs, Vdp2Ram, Vdp2ColorRam, MGX_ROWS_CELLS);
+   VG_T(2, VidsoftDrawSprite(Vdp2Regs, sprite_window_mask, vdp1frontframebuffer, Vdp2Ram, MGX_ROWS_VDP1REGS, Vdp2Lines, Vdp2ColorRam));
+   VG_T(3, Vdp2DrawNBG0(Vdp2Lines, Vdp2Regs, Vdp2Ram, Vdp2ColorRam, MGX_ROWS_CELLS));
+   VG_T(4, Vdp2DrawNBG1(Vdp2Lines, Vdp2Regs, Vdp2Ram, Vdp2ColorRam, MGX_ROWS_CELLS));
+   VG_T(5, Vdp2DrawNBG2(Vdp2Lines, Vdp2Regs, Vdp2Ram, Vdp2ColorRam, MGX_ROWS_CELLS));
+   VG_T(6, Vdp2DrawNBG3(Vdp2Lines, Vdp2Regs, Vdp2Ram, Vdp2ColorRam, MGX_ROWS_CELLS));
+   VG_T(7, Vdp2DrawRBG0(Vdp2Lines, Vdp2Regs, Vdp2Ram, Vdp2ColorRam, MGX_ROWS_CELLS));
    mercury_vg_desc = NULL;
    for (L = 0; L < 6; ++L) pk->desc_rows[L] = pk->desc[VG_HDR(L) + H_KIND] != VG_KIND_NONE ? (int)pk->desc[VG_HDR(L) + H_ROWS] : 0;
    pk->width = vdp2width;
@@ -4788,12 +4799,12 @@ static void VgDescribe(void)
    ++mercury_vg_async_sync;
    MGX_PROFILE_END(MGX_PERF_VG_SNAPSHOT);
    MGX_PROFILE_BEGIN(MGX_PERF_VG_DESCRIBE);
-   VgBackLine();
+   VG_T(0, VgBackLine());
 #else
    MGX_PROFILE_END(MGX_PERF_VG_SNAPSHOT);
    MGX_PROFILE_BEGIN(MGX_PERF_VG_DESCRIBE);
 #endif
-   VgSnapshotFb(pk);
+   VG_T(1, VgSnapshotFb(pk));
    VgDescribeLayers(pk);
    MGX_PROFILE_END(MGX_PERF_VG_DESCRIBE);
 }

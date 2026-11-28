@@ -8,7 +8,7 @@ background layers are drawn by the Wii U GPU, and the emulator spreads its
 work over all three CPU cores: the SH-2 CPUs on one, sound (SCSP + 68000) on
 another, video preparation on the third.
 
-> **Status: early, experimental (v0.1.0).** Some games run at full speed on a
+> **Status: early, experimental (v0.2.0).** Some games run at full speed on a
 > real Wii U, others are still slow or show glitches. See
 > [Game status](#game-status). Português: [abaixo](#português).
 
@@ -88,8 +88,12 @@ Tested on a real Wii U (no frameskip):
 | Battle Garegga | Full speed |
 | DoDonPachi | Full speed |
 | Magical Night Dreams: Cotton 2 | Full speed |
-| Sonic Jam | Playable, about 52 fps |
-| Marvel Super Heroes vs. Street Fighter (4 MiB cart) | Playable, about 49 fps |
+| Magical Night Dreams: Cotton Boomerang | Good; some high-resolution screens slower |
+| Dezaemon 2 | Full speed |
+| Layer Section | Full speed |
+| Marvel Super Heroes vs. Street Fighter (4 MiB cart) | Good |
+| Radiant Silvergun | Good; some intro scenes slower |
+| Sonic Jam | Playable; slow game-select menu, hiccups in the Mega Drive games |
 
 Other games are untested. Reports are welcome: turn on the diagnostic log,
 play until the problem shows, and attach `logs/diagnostic.log`.
@@ -140,7 +144,7 @@ Emulador de Sega Saturn para Wii U, nativo no Aroma. Baseado no Yabause com
 o recompilador SH-2 do Seta GX; o VDP2 é desenhado pela GPU do Wii U e o
 trabalho é dividido entre os três núcleos.
 
-**Estado: versão inicial e experimental (v0.1.0).** Alguns jogos rodam a 60
+**Estado: versão inicial e experimental (v0.2.0).** Alguns jogos rodam a 60
 quadros no console; outros ainda ficam lentos ou com defeitos.
 
 **Instalação**

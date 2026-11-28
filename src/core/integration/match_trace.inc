@@ -18,7 +18,9 @@ static void match_reset(void) {
 }
 static void match_begin(void) {
     memset(&match_current,0,sizeof(match_current));
-    if(!match_session || frame_number<=match_previous_frame) {
+    /* a new session when the frame number goes back (new boot); the same
+       number again is the frame aborted by a pause, run once more */
+    if(!match_session || frame_number<match_previous_frame) {
         ++match_session;match_has_previous=0;match_previous_buttons=0;
         match_input_count=match_input_overflow=0;
     }

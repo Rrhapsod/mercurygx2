@@ -160,9 +160,11 @@ bool video_capture(const char *path) {
 #endif
 }
 #endif
+namespace {unsigned game_screen=0;unsigned unused_blank=3;} /* see video_set_game_screen */
 #ifdef MERCURYGX2_GPU_PRESENT
 /* 71: the menu canvas on both screens (uploaded only when it changed). */
 void video_draw_ui(const uint8_t *rgba, unsigned width, unsigned height, bool changed) {
+    unused_blank=3; /* the menu is on both screens: blank the unused one again after it */
 #ifdef MERCURYGX2_PRESENT_ASYNC
     present_join();
 #endif
@@ -246,8 +248,12 @@ void video_present_waits(uint64_t out[10]) {
 #endif
 /* 70: the game image goes to one screen only (menu choice, Renan): the other
  * one is cleared to black, so the GPU draws the image once per frame. */
-namespace {unsigned game_screen=0;}
-void video_set_game_screen(unsigned screen) {game_screen=screen?1u:0u;}
+/* 73: the screen not chosen for the game gets nothing from the GPU. It is
+ * cleared to black for a few presentations (the scan-out buffers alternate),
+ * then neither cleared nor copied again: 2.1 ms of GPU per frame on the TV
+ * in physical 72. The menu draws on both screens, so after it the black
+ * presentations start again. */
+void video_set_game_screen(unsigned screen) {game_screen=screen?1u:0u;unused_blank=3;}
 void video_draw_frame(const uint8_t *rgba,unsigned width,unsigned height,const char *status) {
     MGX_PROFILE_BEGIN(MGX_PERF_GFX_BEGIN);
 #ifdef MERCURYGX2_CORE_LOAD
@@ -292,17 +298,23 @@ void video_draw_frame(const uint8_t *rgba,unsigned width,unsigned height,const c
     const bool ts_on=present_ts && !present_ts_pending;
     if(ts_on)GX2SampleBottomGPUCycle(&present_ts[0]);
 #endif
-    WHBGfxBeginRenderTV();
-    if(game_screen==0)gpu_presenter_draw(WHBGfxGetTVColourBuffer()->surface.width,WHBGfxGetTVColourBuffer()->surface.height);
-    else WHBGfxClearColor(0.0f,0.0f,0.0f,1.0f);
-    WHBGfxFinishRenderTV();
+    const bool blank=unused_blank>0;
+    if(blank)--unused_blank;
+    if(game_screen==0 || blank) {
+        WHBGfxBeginRenderTV();
+        if(game_screen==0)gpu_presenter_draw(WHBGfxGetTVColourBuffer()->surface.width,WHBGfxGetTVColourBuffer()->surface.height);
+        else WHBGfxClearColor(0.0f,0.0f,0.0f,1.0f);
+        WHBGfxFinishRenderTV();
+    }
 #ifdef MERCURYGX2_CORE_LOAD
     if(ts_on)GX2SampleBottomGPUCycle(&present_ts[1]);
 #endif
-    WHBGfxBeginRenderDRC();
-    if(game_screen==1)gpu_presenter_draw(WHBGfxGetDRCColourBuffer()->surface.width,WHBGfxGetDRCColourBuffer()->surface.height);
-    else WHBGfxClearColor(0.0f,0.0f,0.0f,1.0f);
-    WHBGfxFinishRenderDRC();
+    if(game_screen==1 || blank) {
+        WHBGfxBeginRenderDRC();
+        if(game_screen==1)gpu_presenter_draw(WHBGfxGetDRCColourBuffer()->surface.width,WHBGfxGetDRCColourBuffer()->surface.height);
+        else WHBGfxClearColor(0.0f,0.0f,0.0f,1.0f);
+        WHBGfxFinishRenderDRC();
+    }
 #ifdef MERCURYGX2_CORE_LOAD
     if(ts_on) {GX2SampleBottomGPUCycle(&present_ts[2]);DCFlushRange(present_ts,64);present_ts_pending=true;}
 #endif

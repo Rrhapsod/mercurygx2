@@ -57,6 +57,17 @@ typedef struct {
 } MgxEdge;
 
 static INLINE int mgx_sx13(int v) { return (int)((unsigned)v << 19) >> 19; }
+#ifdef MERCURYGX2_VDP1_FIELD_SKIP
+#ifdef MERCURYGX2_VDP1_FIELD_SKIP_SWITCH
+static int mgx_vdp1_field_skip(void) { /* test builds: MGX_VDP1_FIELD_SKIP=0 keeps the old path */
+   static int on = -1;
+   if (on < 0) { const char *e = getenv("MGX_VDP1_FIELD_SKIP"); on = e ? atoi(e) : 1; }
+   return on;
+}
+#else
+#define mgx_vdp1_field_skip() 1
+#endif
+#endif
 
 static void mgx_edge_setup(MgxEdge *e, int x0, int y0, int x1, int y1, int dmax)
 {
@@ -179,6 +190,16 @@ static INLINE __attribute__((always_inline)) void mgx_quad_line_t(MgxQuad *q, in
 {
    const u16 mode = q->cmd->CMDPMOD;
    const int pcd = mode & 0x800, uce = mode & 0x400, ucm = mode & 0x200;
+#ifdef MERCURYGX2_VDP1_FIELD_SKIP
+   /* 73: double-density interlace draws one field per frame and putpixel
+    * drops the pixels of the other one (CheckDil). A horizontal line (the
+    * minor axis never steps: every pixel is on row y0, no AA pixel) of that
+    * field would be dropped whole: skip it. Texel fetches, end codes and
+    * Gouraud start over at each line, so nothing carries to the next one.
+    * Sprites drawn in high-resolution interlaced screens (Cotton Boomerang's
+    * character select, Sonic Jam's menu) cost half. */
+   if(vdp1interlace == 2 && mgx_sx13(y1 - y0) == 0 && mgx_vdp1_field_skip() && CheckDil(y0 & 0x7FF, q->regs)) return;
+#endif
    if(!pcd) {
       int clipped, swapped;
       if(uce && !ucm) {

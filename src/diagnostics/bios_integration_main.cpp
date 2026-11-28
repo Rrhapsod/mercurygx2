@@ -919,7 +919,14 @@ int main() {
         const auto loop_start=OSGetSystemTime();
 #endif
 #ifdef MERCURYGX2_PERF_ENABLED
+#ifdef MERCURYGX2_GUI
+        /* 73: no profile/match frame while the pause screen runs: the Saturn
+           frame number does not advance there, and each repeat restarted the
+           recorded input session (physical 72 logs kept 1 frame per game) */
+        if(bios.state()==mercury::IntegrationState::Running && !gui_paused)mgx_perf_frame_begin(mercury_saturn_frames()+1);
+#else
         if(bios.state()==mercury::IntegrationState::Running)mgx_perf_frame_begin(mercury_saturn_frames()+1);
+#endif
         MGX_PROFILE_BEGIN(MGX_PERF_INPUT);
 #endif
 #if defined(MERCURYGX2_GUI) && defined(MERCURYGX2_AUTOTEST)

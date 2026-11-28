@@ -163,14 +163,28 @@ extern "C" int mgx_video_workers_init() {
 #endif
     for(unsigned i=0;i<async_slots;++i) {
         auto &a=async_slot[i];
+#ifdef MERCURYGX2_VG_CORE0
+        /* 73: the VDP2 describe job (slot 2) on the third core (the sound
+           worker's, core 0 on the console) instead of behind the VDP1 drawing
+           on core 2: both run at once, the owner waits for the longer one */
+        const auto target=(i==1 || i==2)?(core+2)%3:(core+1)%3;
+#else
         const auto target=i==1?(core+2)%3:(core+1)%3;
+#endif
         a.stats={};a.pending=false;a.finished=1;a.job=nullptr;a.context=nullptr;a.lane=-1;a.seed=1+i;
         OSInitSemaphore(&a.work,0);OSInitSemaphore(&a.done,0);
 #ifdef MERCURYGX2_VG_ASYNC
         /* The VDP2 describe job (slot 2) shares core 2 with the VDP1 drawing
            (slot 0) one level lower: VDP1 runs as before, the describe uses the
            rest of the frame (joined at VBLANK-IN). */
+#ifdef MERCURYGX2_VG_CORE0
+        /* the owner's priority: the sound worker spins on that core one level
+           lower and would starve a lower job; the describe preempts it for
+           ~1-2 ms per frame (a sound wait of the owner at most that long) */
+        const int priority=OSGetThreadPriority(owner)+(i==2?0:1);
+#else
         const int priority=OSGetThreadPriority(owner)+(i==2?2:1);
+#endif
 #else
         const int priority=OSGetThreadPriority(owner)+1;
 #endif

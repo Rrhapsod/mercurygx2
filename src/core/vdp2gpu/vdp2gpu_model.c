@@ -240,7 +240,9 @@ void mgx_vg_packet_submit(MgxVgPacket *pk, const void *cpu_image)
       const char *want = getenv("MGX_VG_PACKET");
       char key[32], list[256];
       if (want) {
+         char *c;
          snprintf(list, sizeof(list), ",%s,", want);
+         for (c = list; *c; ++c) if (*c == ':') *c = ','; /* ':' also separates (runner case lists use ',') */
          snprintf(key, sizeof(key), ",%llu,", frames + 1);
       }
       dump_packet = want && pk->described == 1 && strstr(list, key);
