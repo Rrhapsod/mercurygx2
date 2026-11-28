@@ -1,0 +1,13 @@
+{
+  "repository": "https://github.com/devkitPro/SDL",
+  "commit": "a8f1e43a4a9d70cbae397433e1a3dd40113679aa",
+  "directory": "src/render/wiiu/shaders",
+  "license": "Zlib",
+  "files_sha256": {
+    "textureShader.vsh": "30416f6c2463207050b5171c166b8c5322a94de0e22bbadfce031a6817327d34",
+    "textureShader.psh": "007a2ecc8f1bf399c2f5ef3c438b16f2459a0db3b3cfdf93737e2bc5475fd38a",
+    "textureShader.inc": "367f185e6cbaca94af5f70df3f7245d8c83f619ba4e9e9eb9b56e7bfd2e12aaf",
+    "build_shaders.sh": "57b886b52e5c4b7d233eab1e89156a3ae41335986992a7df381ee23a157bfd82"
+  },
+  "modifications": "None; unchanged shader source and latte-assembler generated GFD include. Native presenter is separate; SDL is not linked."
+}

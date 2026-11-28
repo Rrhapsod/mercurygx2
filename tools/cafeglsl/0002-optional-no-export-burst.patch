@@ -1,0 +1,28 @@
+diff --git a/src/gallium/drivers/r600/r600_asm.c b/src/gallium/drivers/r600/r600_asm.c
+index ffcabe4..d200fef 100644
+--- a/src/gallium/drivers/r600/r600_asm.c
++++ b/src/gallium/drivers/r600/r600_asm.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "r600_asm.h"
++#include <stdlib.h>
+ #include "r600_sq.h"
+ #include "r600_opcodes.h"
+ #include "r600_formats.h"
+@@ -192,7 +193,14 @@ int r600_bytecode_add_output(struct r600_bytecode *bc,
+ 	if (output->gpr >= bc->ngpr)
+ 		bc->ngpr = output->gpr + 1;
+ 
+-	if (bc->cf_last && (bc->cf_last->op == output->op ||
++	/* Local (MercuryGX2/sdk): CAFEGLSL_NO_EXPORT_BURST keeps each export a
++	 * separate CF instruction. Bursts are valid on the hardware, but the
++	 * Cemu 2.6 shader translator exports only the first element of a vertex
++	 * shader parameter burst, which breaks verification off the console. */
++	static int no_burst = -1;
++	if (no_burst < 0)
++		no_burst = getenv("CAFEGLSL_NO_EXPORT_BURST") != NULL;
++	if (!no_burst && bc->cf_last && (bc->cf_last->op == output->op ||
+ 		(bc->cf_last->op == CF_OP_EXPORT &&
+ 		output->op == CF_OP_EXPORT_DONE)) &&
+ 		output->type == bc->cf_last->output.type &&

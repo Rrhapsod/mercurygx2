@@ -1,0 +1,5 @@
+https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.8/mbedtls-3.6.8.tar.bz2
+sha256 bc54b818e87f49c0b3281dd85d24adaede0e63b4e822e3fbd49c005a38b9595b
+Copied unchanged: library/ (minus Makefile, CMakeLists.txt), include/, LICENSE, README.md.
+License: Apache-2.0 OR GPL-2.0-or-later; MercuryGX2 uses it under GPL-2.0-or-later.
+Configuration: src/net/mgx_mbedtls_config.h (MBEDTLS_CONFIG_FILE).

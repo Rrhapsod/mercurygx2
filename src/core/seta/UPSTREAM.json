@@ -1,0 +1,27 @@
+{
+  "repository": "https://github.com/fadedled/seta-gx",
+  "commit": "facc5fca0f9eb5e456ca8b2c4289cf56523b9d26",
+  "license": "GPL-2.0-only",
+  "files": {
+    "compiler.c": {
+      "source": "sh2/drc/compiler.c",
+      "sha256": "efd75efc4796b8b705ffc07192d3302108695d8221bbae974f00741d8c17170e"
+    },
+    "jit_code.S": {
+      "source": "sh2/drc/jit_code.s",
+      "sha256": "4e6362a182449f96d1517553c61269e2c980930f0cd9facf15af366e7ca3a22d"
+    },
+    "emit_ppc.inc": {
+      "source": "drc/emit_ppc.inc",
+      "sha256": "5596e9a94e38483c4b7a2cd6ec90ac90f18b99b8e6091f2106842e05ec2464ba"
+    },
+    "sh2.h": {
+      "source": "sh2/sh2.h",
+      "sha256": "4bbb7b7099778fae5a39098d1b8e8f6fdc7a9a0cc6d2a4994d94517a349d25de"
+    },
+    "compiler.h": {
+      "source": "sh2/drc/compiler.h",
+      "sha256": "4521c2e4571c8058c7209eabcfcf64ccf47c7314e0d017d6ee11d3ace200a8c1"
+    }
+  }
+}

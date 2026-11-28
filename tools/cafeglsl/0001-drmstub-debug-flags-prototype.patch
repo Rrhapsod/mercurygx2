@@ -1,0 +1,14 @@
+diff --git a/src/gallium/winsys/radeon/drmstub/radeon_drm_winsys.c b/src/gallium/winsys/radeon/drmstub/radeon_drm_winsys.c
+index 35cedcd..ba1a856 100644
+--- a/src/gallium/winsys/radeon/drmstub/radeon_drm_winsys.c
++++ b/src/gallium/winsys/radeon/drmstub/radeon_drm_winsys.c
+@@ -35,7 +35,8 @@
+ 
+ PUBLIC struct radeon_winsys *
+ radeon_drm_winsys_create(int fd, const struct pipe_screen_config *config,
+-                         radeon_screen_create_t screen_create)
++                         radeon_screen_create_t screen_create,
++                         uint64_t debug_flags)
+ {
+    assert(false);
+    struct radeon_drm_winsys *ws;

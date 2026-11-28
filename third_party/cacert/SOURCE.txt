@@ -1,0 +1,5 @@
+cacert.pem: Mozilla root certificates (certdata.txt) as extracted by the curl project.
+https://curl.se/ca/cacert.pem, "Certificate data from Mozilla as of: Thu Nov  5 04:12:01 2026 GMT"
+sha256 427c064216761a1e72a8b30f0d954d08cb6e4435a82091fb865afd20c8497285 (matches https://curl.se/ca/cacert.pem.sha256)
+License: MPL-2.0 (Mozilla certdata.txt); the file is used unchanged as data.
+Use: root store for the HTTPS cover downloads (src/net/https.cpp); embedded in the executable.

@@ -1,0 +1,339 @@
+--- a/compiler.c
++++ b/compiler.c
+@@ -13,11 +13,12 @@
+  * this program; if not, see <http://www.gnu.org/licenses/>.
+  *******************************************************************************/
+ 
+-#include "../../drc/emit_ppc.inc"
+-#include "../sh2.h"
++#include "runtime.h"
++#include "emit_ppc.inc"
++#include "sh2.h"
+ #include "compiler.h"
+-#include "ogc/pad.h"
+-#include "ogc/video.h"
++
++
+ #include <malloc.h>
+ #include <stdlib.h>
+ 
+@@ -124,6 +125,7 @@
+ u32 ifc_array[4*1024] ATTRIBUTE_ALIGN(32);	//8k instructions
+ 
+ u32 drc_code_pos = 0;
++static unsigned seta_linear;
+ u32 _uses_t = 1;			//T bit check must not allways be done
+ u32 _jit_opcode = 0;
+ u32 rn = 0;
+@@ -807,32 +809,25 @@
+ 	PPCC_ADDI(rn, 0, EXT_IMM8(imm));	//NOTE: Must sign extend immidiate
+ 
+ 
+-#define SH2JIT_MOVWI /* MOV.W @(disp,PC),Rn  1001nnnndddddddd */ \
+-	u32 iaddr = (curr_pc+4) + ((disp & 0xFF) << 1); \
+-	if (1) { \
+-		PPCC_ADDI(rn, 0, sh2_Read16(iaddr)); \
+-	} else { \
+-		u32 val = (u32) sh2_GetPCAddr(iaddr); \
+-		PPCC_ADDIS(rn, 0, (val >> 16));		/*Set high imm 16 bits */ \
+-		PPCC_ORI(rn, rn, val);				/*Set low imm 16 bits */ \
+-		PPCC_LHA(rn, rn, 0); \
+-	} \
+-
+-
+-#define SH2JIT_MOVLI /* MOV.L @(disp,PC),Rn  1101nnnndddddddd */ \
+-	u32 iaddr = ((curr_pc + 4) & 0xFFFFFFFC) + ((disp & 0xFF) << 2); \
+-	if (1) { \
+-		u32 val = (u32) sh2_GetPCAddr(iaddr); \
+-		PPCC_ADDIS(3, 0, (val >> 16));		/*Set high imm 16 bits */ \
+-		PPCC_ORI(3, 3, val);				/*Set low imm 16 bits */ \
+-		PPCC_LWZ(rn, 3, 0); \
+-	} else { \
+-		u32 val = sh2_Read32(iaddr); \
+-		PPCC_ADDIS(rn, 0, (val >> 16));		/*Set high imm 16 bits */ \
+-		PPCC_ORI(rn, rn, val);				/*Set low imm 16 bits */ \
+-	} \
+-
+-
++/* Literals are data, not compile-time constants or pointers into the decoder's
++ * temporary snapshot. Read them on execution, including mutable RAM literals. */
++#define SH2JIT_MOVWI \
++ if(ifc_array[i] & IFC_IS_DELAY) { \
++  PPCE_LOAD(3, pc); PPCC_ADDI(3, 3, 2+((disp&255)<<1)); \
++ } else { \
++  u32 iaddr=curr_pc+4+((disp&255)<<1); \
++  PPCC_ADDIS(3,0,iaddr>>16); PPCC_ORI(3,3,iaddr); \
++ } \
++ PPCC_BL(sh2_Read16); PPCC_EXTSH(rn,3);
++
++#define SH2JIT_MOVLI \
++ if(ifc_array[i] & IFC_IS_DELAY) { \
++  PPCE_LOAD(3,pc); PPCC_ADDI(3,3,2); PPCC_RLWINM(3,3,0,0,29); PPCC_ADDI(3,3,(disp&255)<<2); \
++ } else { \
++  u32 iaddr=((curr_pc+4)&~3u)+((disp&255)<<2); \
++  PPCC_ADDIS(3,0,iaddr>>16); PPCC_ORI(3,3,iaddr); \
++ } \
++ PPCC_BL(sh2_Read32); PPCC_MOV(rn,3);
+ 
+ #define SH2JIT_MOVBLG /* MOV.B @(disp,GBR),R0  11000100dddddddd */ \
+ 	PPCE_LOAD(GP_GBR, gbr);						 \
+@@ -913,15 +908,14 @@
+ 
+ 
+ 
+-#define SH2JIT_MOVA /* MOVA @(disp,PC),R0  11000111dddddddd */ \
+-	u32 iaddr = ((curr_pc+4) & 0xFFFFFFFC) + ((disp & 0xFF) << 2); \
+-	PPCC_ADDIS(GP_R0, 0, (iaddr >> 16));			/*Set high imm 16 bits */ \
+-	PPCC_ORI(GP_R0, GP_R0, iaddr);				/*Set low imm 16 bits */ \
+-	if (ifc_array[i] & IFC_IS_DELAY) { \
+-		pc_breakpoint_val = 6; \
+-	}
+-
+-	//TODO: Check for delay-slot
++#define SH2JIT_MOVA \
++ if(ifc_array[i] & IFC_IS_DELAY) { \
++  PPCE_LOAD(GP_R0,pc); PPCC_ADDI(GP_R0,GP_R0,2); \
++  PPCC_RLWINM(GP_R0,GP_R0,0,0,29); PPCC_ADDI(GP_R0,GP_R0,(disp&255)<<2); \
++ } else { \
++  u32 iaddr=((curr_pc+4)&~3u)+((disp&255)<<2); \
++  PPCC_ADDIS(GP_R0,0,iaddr>>16); PPCC_ORI(GP_R0,GP_R0,iaddr); \
++ }
+ 
+ 
+ #define SH2JIT_MOVT /* MOVT Rn  0000nnnn00101001 */ \
+@@ -1207,6 +1201,7 @@
+ //This function generates block of metadata for subsequent passes
+ u16* _jit_GenIFCBlock(u32 addr)
+ {
++	seta_linear=0;
+ 	u32 bstate = BSTATE_CONT;
+ 	u32 curr_pc = addr;
+ 	//Pass 0, check instructions and decode one by one:
+@@ -1224,7 +1219,9 @@
+ 	u32 dt_used = 0;
+ 	u32 last_t = 0;
+ 	while (bstate != BSTATE_END) {
+-		u16 inst = *(inst_ptr++);
++        if (instr_count >= 128 && bstate != BSTATE_IN_DELAY) {seta_linear=1;break;}
++		u16 inst = seta_fetch(curr_pc);
++        *(inst_ptr++) = inst;
+ 		u32 ifc = 0;
+ 		_jit_opcode = inst;
+ 
+@@ -1415,6 +1412,8 @@
+ 			case 0b1111: { ifc = IFC_ILLEGAL | IFC_RLS(RLS_S15); bstate = BSTATE_END;} break;
+ 		}
+ 
++		if (seta_is_store(inst) && bstate == BSTATE_CONT) {bstate = BSTATE_END;seta_linear=1;}
++
+ 		//Mark regs that need to be loadaed/stored
+ 		u32 rn = REG_NUM_R((inst >> 8) & 0xF);
+ 		u32 rm = REG_NUM_R((inst >> 4) & 0xF);
+@@ -1451,7 +1450,7 @@
+ 	}
+ 
+ 	//basic loop idle: there are no writes to memory and the destination address is the start of the block
+-	if (!has_write && !dt_used && addr == dst_addr) {
++	if (0 && !has_write && !dt_used && addr == dst_addr) {
+ 		block_data.entry_addr = 1;
+ 	} else {
+ 		block_data.entry_addr = 0;
+@@ -1480,7 +1479,19 @@
+ 	return 0;
+ }
+ 
++#ifdef MERCURYGX2_MATCH_TRACE
++#include "core/integration/match_trace.h"
++static u32 match_generate_block(u32 addr);
++u32 _jit_GenBlock(u32 addr) {
++    uint64_t start=mgx_match_clock();
++    u32 result=match_generate_block(addr);
++    mgx_match_cost(MGX_MATCH_COMPILE,start);
++    return result;
++}
++static u32 match_generate_block(u32 addr)
++#else
+ u32 _jit_GenBlock(u32 addr)
++#endif
+ {
+ 	//Pass 0, check instructions and decode one by one:
+ 	u32 blk;
+@@ -1491,18 +1502,20 @@
+ 	sector = (((0x8FF5 << sector) << 5) & 0x180000);
+ 	u32 drc_indx = ((addr >> 1) & 0x7FFFF) | sector;
+ 
+-	if ((blk = _jit_check_idleloop(addr))) {
++	if (0 && (blk = _jit_check_idleloop(addr))) {
+ 		drc_blocks[drc_indx] = blk;
+ 		return blk;
+ 	}
+ 
+ 	u16 *inst_ptr = _jit_GenIFCBlock(addr);
++    
+ 
+-	if (drc_code_pos + (block_data.instr_count * 8) >= DRC_CODE_SIZE) {
++	if (drc_code_pos + (block_data.instr_count * 64 + 64) >= DRC_CODE_SIZE - 128) {
+ 		HashClearAll();
+ 	}
+ 
+ 	u32 *icache_ptr = &drc_code[drc_code_pos];
++    u32 *emission_start = icache_ptr;
+ 	//u32 *iblock_arr = iblock;
+ 
+ 	u32 reg_count = 1;
+@@ -1677,6 +1690,7 @@
+ 		++curr_cycles;	//At least one cycle
+ 	}
+ 
++    if(seta_linear) {PPCC_ADDIS(GP_PC,0,curr_pc>>16);PPCC_ORI(GP_PC,GP_PC,curr_pc);PPCE_SAVE(GP_PC,pc);}
+ #if 1
+ 	if (block_data.entry_addr) {
+ #else
+@@ -1707,8 +1721,10 @@
+ 	blk = (u32) &drc_code[drc_code_pos];
+ 	s32 len = ((u8*) icache_ptr - (u8*) blk);
+ 	u32 iblock_pos = ((u32) blk) & ~0x1F;
+-	DCStoreRange((void*) iblock_pos, len + 0x20);
+-	ICInvalidateRange((void*) iblock_pos, len + 0x20);
++	(void)iblock_pos;
++    if (!seta_publish(emission_start, (unsigned)len)) return (u32)jit_exit;
++    blk = seta_rx(emission_start);
++    seta_mark_source(addr, block_data.instr_count * 2);
+ 	drc_blocks[drc_indx] = blk;
+ 	drc_code_pos += len >> 2;
+ 
+@@ -1719,10 +1735,10 @@
+ void sh2_DrcInit(void)
+ {
+ 	if (!drc_code) {
+-		drc_code = memalign(32, DRC_CODE_SIZE*sizeof(*drc_code));
++		drc_code = seta_code_buffer();
+ 	}
+ 	if (!drc_blocks) {
+-		drc_blocks = memalign(32, BLOCK_ARR_SIZE*sizeof(drc_blocks));
++		drc_blocks = seta_block_table();
+ 	}
+ 	HashClearAll();
+ }
+@@ -1788,7 +1804,7 @@
+ 	//	//pc_breakpoint_val = key;
+ 	//}
+ 	//drc_code_pos = 0;
+-	return drc_blocks[i];
++	return seta_lookup(addr, i);
+ }
+ 
+ void HashClearRange(u32 start_addr, u32 len)
+@@ -1831,6 +1847,7 @@
+ 		drc_blocks[i] = (u32) _jit_GenBlock;
+ 	}
+ 	drc_code_pos = 0;
++    seta_clear_sources();
+ }
+ 
+ 
+@@ -1842,4 +1859,4 @@
+ // PPC 80b124f4 -> SH2 060034ac
+ 
+ //Both the interpreter and the dynarec
+-//reach teh 06000952 PC address
+\ No newline at end of file
++//reach teh 06000952 PC address
+--- a/jit_code.S
++++ b/jit_code.S
+@@ -13,8 +13,10 @@
+  * this program; if not, see <http://www.gnu.org/licenses/>.
+  *******************************************************************************/
+ 
+-#include <ppc-asm.h>
+-#include <ogc/machine/asm.h>
++#define FUNC_START(x) .globl x; .type x,@function; x:
++#define FUNC_END(x) .size x,.-x
++.text
++.balign 4
+ 
+ 	.extern _jit_GenBlock
+ 	.extern HashGet
+@@ -23,10 +25,12 @@
+ 
+ //r3 contains sh2 context and r4 the number of cycles to exectue
+ FUNC_START(sh2_DrcExec)
+-	stwu r1, -92(r1)
++	stwu r1, -112(r1)
+ 	mflr r0
+-	stw r0, (92+4)(r1)
+-	stmw r14, (92-((31-14)*4))(r1)	//store host regs
++	stw r0, 116(r1)
++	mfcr r0
++	stw r0, 24(r1)
++	stmw r14, 32(r1)	//store host regs
+ 	mr r31, r3						//move to sh2 context (r31)
+ 	lwz r5, (25*4)(r31)  			//load cycles
+ 	subf r5, r4, r5 				//subtract the cycles we need to run
+@@ -75,10 +79,12 @@
+ 	stw r29, (15*4)(r31)
+ 	stw r30, (16*4)(r31) //SR
+ 	//Load host regs and return to SH2Exec
+-	lwz r0, (92+4)(r1)
++	lwz r0, 24(r1)
++	mtcrf 0x38, r0
++	lwz r0, 116(r1)
+ 	mtlr r0
+-	lmw r14, (92 - ((31-14)*4))(r1)
+-	addi r1, r1, 92
++	lmw r14, 32(r1)
++	addi r1, r1, 112
+ 	blr
+ FUNC_END(jit_exit)
+ 
+@@ -107,7 +113,8 @@
+ 	add. r5, r5, r3 				//update and check if cycles >= 0
+ 	stw r5, (25*4)(r31)				//store cycles
+ 	bc 0b00100, 0, jit_exit			//move to JIT exit if cycles >= 0
+-	lwz r3, 0(r4)					//fetch block address from previous block
++	lwz r3, (17*4)(r31)
++	bl HashGet                       // Exact virtual PC tag, including aliases.
+ 	mtctr r3						//Set block (could be _jit_GenBlock)
+ 	lwz r3, (17*4)(r31)				//load PC if we need to recompile block
+ 	bcctrl 0b10100, 1				//execute block (linked if _jit_GenBlock is called)
+@@ -276,3 +283,5 @@
+ 	stw    r4, (25*4)(r31)
+ 	b      jit_exit
+ FUNC_END(jit_idle_loop0)
++
++.section .note.GNU-stack,"",@progbits
+--- a/emit_ppc.inc
++++ b/emit_ppc.inc
+@@ -119,8 +119,8 @@
+ #define PPCC_CROR(cD, cA, cB)				EMIT(0x4C000382 | ((cD) << 21) | ((cA) << 16) | ((cB) << 11))
+ 
+ //Branch inst
+-#define PPCC_B(addr)						EMIT(0x48000000 | ((((u32) addr - (u32)icache_ptr) & 0x3FFFFFC)))
+-#define PPCC_BL(addr)						EMIT(0x48000001 | ((((u32) addr - (u32)icache_ptr) & 0x3FFFFFC)))
++#define PPCC_B(addr) EMIT(seta_branch((uintptr_t)(addr), icache_ptr, 0))
++#define PPCC_BL(addr) EMIT(seta_branch((uintptr_t)(addr), icache_ptr, 1))
+ #define PPCC_BCT(cB, disp)					EMIT(0x40000000 | ((0b01100) << 21) | ((cB) << 16) | (((disp) << 2) & 0xFFFC))
+ #define PPCC_BCF(cB, disp)					EMIT(0x40000000 | ((0b00100) << 21) | ((cB) << 16) | (((disp) << 2) & 0xFFFC))
+ #define PPCC_BLR							EMIT(0x4E800020)
+--- a/sh2.h
++++ b/sh2.h
+@@ -16,7 +16,7 @@
+ #ifndef __SH2_H__
+ #define __SH2_H__
+ 
+-#include <gctypes.h>
++#include "types.h"
+ 
+ //===================================
+ // SH2 Flags
+--- a/compiler.h
++++ b/compiler.h
+@@ -17,7 +17,7 @@
+ #ifndef __SH2_COMPILER_H__
+ #define __SH2_COMPILER_H__
+ 
+-#include <gccore.h>
++#include "types.h"
+ 
+ 
+ extern u32 *drc_blocks;
