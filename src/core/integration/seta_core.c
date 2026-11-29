@@ -685,6 +685,22 @@ static void lk_slice(SH2_struct *c,SH2 *s,unsigned i,u32 budget) {
   const int idle_exit=s->cycles==0 && s->pc==before.PC;
   c->cycles=idle_exit?budget:c->cycles+1+s->cycles;
   ++lk_blocks;
+  { /* debug: MGX_SETA_WATCH + MGX_SETA_WATCH_MASK in lockstep: the block (and
+       its logged writes) that stores a value outside mask:value there */
+   static u32 w=1,last,mask,ok;
+   if(w==1) {const char *e=getenv("MGX_SETA_WATCH");w=e?(u32)strtoul(e,NULL,16):0;
+    const char *m=getenv("MGX_SETA_WATCH_MASK");if(m) {char *x;mask=(u32)strtoul(m,&x,16);if(*x==':')ok=(u32)strtoul(x+1,NULL,16);}
+    if(w)last=MappedMemoryReadLongNocache(c,w);}
+   if(w) {const u32 v=MappedMemoryReadLongNocache(c,w);
+    if(v!=last && mask && (v&mask)!=ok) {
+     fprintf(stderr,"LKWATCH cpu=%u block=%08x end=%08x %08x -> %08x\n",i,(unsigned)before.PC,(unsigned)s->pc,(unsigned)last,(unsigned)v);
+     for(int r=0;r<16;++r)fprintf(stderr," R%d=%08x",r,(unsigned)before.R[r]);fprintf(stderr," PR=%08x GBR=%08x\n",(unsigned)before.PR,(unsigned)before.GBR);
+     for(unsigned k=0;k<lk_n;++k)fprintf(stderr,"  acc kind=%u size=%u addr=%08x val=%08x\n",lk_log[k].kind,lk_log[k].size,(unsigned)lk_log[k].addr,(unsigned)lk_log[k].val);
+     for(u32 a=(before.PC&~1u)-16;a<(s->pc&~1u)+8;a+=2)fprintf(stderr,"  code %08x %04x\n",(unsigned)a,(unsigned)MappedMemoryReadWordNocache(c,a));
+     fprintf(stderr,"  after: R0=%08x R1=%08x R2=%08x R3=%08x R4=%08x R5=%08x R6=%08x R7=%08x SR=%08x\n",(unsigned)s->r[0],(unsigned)s->r[1],(unsigned)s->r[2],(unsigned)s->r[3],(unsigned)s->r[4],(unsigned)s->r[5],(unsigned)s->r[6],(unsigned)s->r[7],(unsigned)s->sr);
+    }
+    last=v;}
+  }
 #ifdef MERCURYGX2_SETA_LDC_IRQ
   if(ldc_irqs[i]!=ldc0)
 #else
@@ -834,6 +850,9 @@ static void exec(SH2_struct *c,u32 budget) {
  #endif
 #ifdef MGX_SETA_DEBUG_WATCH
  if(dbg_watch) {const u32 v=MappedMemoryReadLongNocache(c,dbg_watch);
+  /* MGX_SETA_WATCH_MASK=mask:value: report only changes to values with (v & mask) != value */
+  static u32 dbg_mask=1,dbg_ok;if(dbg_mask==1) {const char *m=getenv("MGX_SETA_WATCH_MASK");dbg_mask=0;if(m) {char *e;dbg_mask=(u32)strtoul(m,&e,16);if(*e==':')dbg_ok=(u32)strtoul(e+1,NULL,16);}}
+  if(v!=dbg_value && dbg_mask && (v&dbg_mask)==dbg_ok) dbg_value=v;
   if(v!=dbg_value)fprintf(stderr,"SWATCH %s slice %08x..%08x %08x -> %08x R15=%08x ldc=%llu\n",i?"S":"M",(unsigned)dbg_pc,(unsigned)s->pc,(unsigned)dbg_value,(unsigned)v,(unsigned)s->r[15],
 #ifdef MERCURYGX2_SETA_LDC_IRQ
    (unsigned long long)ldc_irqs[0]

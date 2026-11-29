@@ -662,9 +662,9 @@ FN S32 sprite_alpha_rgb(S32 i, S32 j, S32 vw, S32 vh) {
    if (test_both_window(HDI(H_CCWCTL), clip_hd(H_CCCLIP), i, j, vw, vh) != 0 && (ccctl & 0x40) != 0) {
       S32 cs = HDI(H_SP_SPCCCS);
       S32 cn = HDI(H_SP_SPCCN);
-      S32 p0 = HDI(H_SP_PRIO);
+      S32 p0 = LNI(L_SP_PRIO);
       if ((cs == 0 && p0 <= cn) || (cs == 1 && p0 == cn) || (cs == 2 && p0 >= cn) || cs == 3) {
-         alpha = HDI(H_SP_CCT);
+         alpha = LNI(L_SP_CCT);
          if ((ccctl & 0x300) != 0) alpha |= 0x80;
       }
    }
@@ -676,14 +676,14 @@ FN S32 sprite_alpha_bank(S32 i, S32 j, S32 vw, S32 vh, SprInfo s, U32 dot) {
    if (test_both_window(HDI(H_CCWCTL), clip_hd(H_CCCLIP), i, j, vw, vh) != 0 && (ccctl & 0x40) != 0) {
       S32 cs = HDI(H_SP_SPCCCS);
       S32 cn = HDI(H_SP_SPCCN);
-      S32 pr = HDI(H_SP_PRIO + s.priority);
+      S32 pr = LNI(L_SP_PRIO + s.priority);
       BOOL transparent = (cs == 0 && pr <= cn) || (cs == 1 && pr == cn) || (cs == 2 && pr >= cn) ||
                          (cs == 3 && (dot & 0x80000000u) != 0u);
       if ((ccctl & 0x200) != 0) {
-         alpha = HDI(H_SP_CCT + s.colorcalc);
+         alpha = LNI(L_SP_CCT + s.colorcalc);
          if (transparent) alpha |= 0x80;
       } else if (transparent) {
-         alpha = HDI(H_SP_CCT + s.colorcalc);
+         alpha = LNI(L_SP_CCT + s.colorcalc);
          if ((ccctl & 0x100) != 0) alpha |= 0x80;
       }
    }
@@ -725,28 +725,28 @@ FN Pix sprite_pixel(S32 i) {
       if ((pixel & 0x8000) != 0 && HDI(H_SP_COLORMODE) != 0) {
          S32 alpha = sprite_alpha_rgb(i, j, vw, vh);
          if (pixel != 0x8000 || type < 2 || (type < 8 && !swe))
-            return pix_put(HDI(H_SP_PRIO), line_color_offset(colsat16(alpha, TOU(pixel))), ls, 0, 0);
+            return pix_put(LNI(L_SP_PRIO), line_color_offset(colsat16(alpha, TOU(pixel))), ls, 0, 0);
          return pix_none();
       }
       SprInfo s = sprite_info(type, pixel);
-      if (s.nshadow) return pix_put(HDI(H_SP_PRIO + s.priority), colsat16(0x3f, 0u), ls, 1, 0);
+      if (s.nshadow) return pix_put(LNI(L_SP_PRIO + s.priority), colsat16(0x3f, 0u), ls, 1, 0);
       U32 dot = color_ram_get_color(HDI(H_CRAMMODE), HDI(H_SP_VDP1OFS) + s.pixel);
       S32 alpha = sprite_alpha_bank(i, j, vw, vh, s, dot);
       S32 st = 0;
       if (s.mshadow) {
          st = 2;
-         if (s.pixel == 0) return pix_put(HDI(H_SP_PRIO + s.priority), line_color_offset(colsat32(alpha, 0u)), ls, st, 0);
+         if (s.pixel == 0) return pix_put(LNI(L_SP_PRIO + s.priority), line_color_offset(colsat32(alpha, 0u)), ls, st, 0);
       }
       if (swe && test_both_window(wctl, clip_ln(L_CLIP), i, j, vw, vh) == 0) return pix_none();
-      return pix_put(HDI(H_SP_PRIO + s.priority), line_color_offset(colsat32(alpha, dot)), ls, st, 0);
+      return pix_put(LNI(L_SP_PRIO + s.priority), line_color_offset(colsat32(alpha, dot)), ls, st, 0);
    }
    S32 pixel = TOI(fb_byte(at));
    if (pixel == 0) return pix_none();
    SprInfo s = sprite_info(type, pixel);
-   if (s.nshadow) return pix_put(HDI(H_SP_PRIO + s.priority), colsat16(0x3f, 0u), ls, 1, 0);
+   if (s.nshadow) return pix_put(LNI(L_SP_PRIO + s.priority), colsat16(0x3f, 0u), ls, 1, 0);
    U32 dot = color_ram_get_color(HDI(H_CRAMMODE), HDI(H_SP_VDP1OFS) + s.pixel);
    S32 alpha = sprite_alpha_bank(i, j, vw, vh, s, dot);
-   return pix_put(HDI(H_SP_PRIO + s.priority), line_color_offset(colsat32(alpha, dot)), ls, 0, 0);
+   return pix_put(LNI(L_SP_PRIO + s.priority), line_color_offset(colsat32(alpha, dot)), ls, 0, 0);
 }
 /* Sprite window mask: index written by output pixel i of row oy, or -1.
  * (VidsoftDrawSprite writes spr_window_mask[y * vdp2width + x] with the

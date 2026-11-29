@@ -29,6 +29,8 @@ void video_log_layout();
 #endif
 #ifdef MERCURYGX2_CORE_LOAD
 /* frames, GPU wait us, vsync wait us, frames whose previous GPU work was still running */
-void video_present_waits(uint64_t out[10]); /* frames, gpu_wait_us, vsync_wait_us, gpu_busy, flips, flip_latency_us, late_flips, gpu-timed frames, tv_us, drc_us */
+void video_present_waits(uint64_t out[10]);
+/* 0.3.0: frames per second in a corner of the game picture (Settings). */
+void video_set_fps_overlay(bool on); /* frames, gpu_wait_us, vsync_wait_us, gpu_busy, flips, flip_latency_us, late_flips, gpu-timed frames, tv_us, drc_us */
 #endif
 }

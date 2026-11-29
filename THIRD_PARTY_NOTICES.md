@@ -20,11 +20,15 @@ and, where the code was changed, the changes (`patches.diff`, `port.diff`).
 Notes:
 
 - The menu text uses the Wii U's own system font, read at run time; no font
-  is distributed. The "MercuryGX2" wordmark in the launch images
-  (`assets/tv.png`, `assets/drc.png`) was rendered with Noto Sans Bold
-  (SIL Open Font License); the font itself is not included.
-- The icon, launch images and menu artwork are drawn by MercuryGX2's own code
-  (`src/ui/logo.cpp`, `tools/make_icon.cpp`), under GPL-2.0-only.
+  is distributed. The "MercuryGX2" wordmark, the clock and the region badges
+  use MercuryGX2's own pixel font (`src/ui/logo.cpp`).
+- The icon artwork (`assets/icon.png`, the pixel-art moon with "GX2") was
+  provided by the project's maintainer. The menu's moon
+  (`src/ui/moon_sprite.inc`) is taken from that image by
+  `tools/make_icon.py`.
+- The launch images (`assets/tv.png`, `assets/drc.png`) and the rest of the
+  menu artwork are drawn by MercuryGX2's own code (`src/ui/logo.cpp`,
+  `tools/make_icon.cpp`), under GPL-2.0-only.
 - The menu's look was inspired by WiiUStation by cassiojsl
   (https://github.com/cassiojsl/WiiUStation). MercuryGX2's menu is a new
   implementation: no WiiUStation code, images or text were copied.

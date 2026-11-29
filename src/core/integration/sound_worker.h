@@ -17,6 +17,7 @@ void mgx_sound_worker_wait(void);
 typedef struct {
    unsigned long long jobs, waits, sleeps; /* waits: the owner found the job unfinished */
    unsigned long long wait_us; /* owner time spent spinning in those waits */
+   unsigned long long stolen;  /* 79 (SOUND_STEAL): jobs the owner ran itself because the worker had not started them */
    unsigned core;
 } MgxSoundWorkerStats;
 void mgx_sound_worker_stats(MgxSoundWorkerStats *out);

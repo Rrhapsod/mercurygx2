@@ -64,7 +64,7 @@ struct Pass {
     int vs_size=-1, ps_hdr=-1, vs_hdr=-1, ps_dbg=-1;
     int ps_tex[12], vs_tex[4];
 };
-enum { P_LAYER, P_ROT, P_SPRITE, P_COMPOSE, P_MASK, P_DIFF, P_COUNT };
+enum { P_LAYER, P_ROT, P_SPRITE, P_COMPOSE, P_MASK, P_DIFF, P_LAYER_PLAIN, P_ROT_PLAIN, P_LAYER_NOFX, P_ROT_NOFX, P_COUNT };
 Pass passes[P_COUNT];
 const char *const ps_names[12]={"t_vram","t_cram","t_desc","t_fb","t_mask","t_l0","t_l1","t_l2","t_l3","t_l4","t_l5",nullptr};
 const char *const vs_names[4]={"t_desc4","t_desc","t_fb","t_cram"};
@@ -91,10 +91,22 @@ unsigned stats_images=0, stats_described=0, stats_waits=0, stats_begins=0, stats
  * [8] compositor. */
 constexpr unsigned TS_COUNT=9;
 constexpr unsigned TS_BYTES=128; // TS_COUNT 64-bit samples (72 bytes), whole cache lines
-uint64_t pass_us[TS_COUNT]{}, pass_frames=0, clears_done=0, clears_skipped=0;
+uint64_t pass_us[TS_COUNT]{}, pass_frames=0, clears_done=0, clears_skipped=0, plain_layers=0, nofx_layers=0, generic_layers=0, reused_layers=0;
+/* 79: the "plain" scroll/rotation shaders have these header fields as
+ * constants (tools/build_vdp2_shaders.py, PLAIN_FIELDS, same order); a layer
+ * uses them only when its header holds exactly these values. */
+constexpr struct {unsigned field, value;} plain_fields[]={{H_WCTL,0},{H_CCWCTL,0},{H_SPECIALCODE,0},{H_SCMODE,0},{H_SCFUNC,0},
+    {H_LINESCREEN,0},{H_SHADOW_EN,0},{H_COLOROFFSET,0},{H_MOSX,1},{H_BADCYCLE,0},{H_VRSIZE,0}};
+/* 0 generic, 1 "nofx" (all but the two window fields), 2 "plain" (all) */
+int plain_header(const uint32_t *h) {
+    for(unsigned k=2;k<sizeof(plain_fields)/sizeof(plain_fields[0]);++k)if(h[plain_fields[k].field]!=plain_fields[k].value)return 0;
+    return h[plain_fields[0].field]==plain_fields[0].value && h[plain_fields[1].field]==plain_fields[1].value?2:1;
+}
 /* Extent of each layer buffer written since its last clear (0 = clean):
    a clear is needed only when the new draw does not cover it. */
 unsigned layer_w[6]{704,704,704,704,704,704}, layer_h[6]{256,256,256,256,256,256};
+/* 76: the image (MgxVgPacket::layer_base) whose layer L each buffer holds; 0: none known */
+unsigned layer_base[6]{};
 
 void *alloc(size_t size,size_t align) {
     void *p=memalign(align<256?256:align,size);
@@ -290,7 +302,7 @@ void draw(Packet &k) {
     ts_mark(k,0);
     if(p.described==2) {
         for(auto &cb:layers) {GX2ClearColor(&cb,0,0,0,0);GX2SetContextState(context);flush_target(cb);}
-        for(unsigned L=0;L<6;++L)layer_w[L]=layer_h[L]=0;
+        for(unsigned L=0;L<6;++L)layer_w[L]=layer_h[L]=layer_base[L]=0;
     }
     if(p.described==1) {
         ++stats_described;
@@ -324,10 +336,19 @@ void draw(Packet &k) {
             if(clear) {
                 GX2ClearColor(&layers[L],0,0,0,0);
                 GX2SetContextState(context);
-                layer_w[L]=layer_h[L]=0;++clears_done;
+                layer_w[L]=layer_h[L]=layer_base[L]=0;++clears_done;
             } else ++clears_skipped;
+            /* 76: same descriptor words and memory as the image this buffer
+               holds (the core compares them): keep it */
+            const bool keep=draws && kind!=VG_KIND_SPRITE && !clear && !mgx_vg_debug && p.layer_base[L] && p.layer_base[L]==layer_base[L] &&
+                            layer_w[L]==width && layer_h[L]==rows;
+            if(keep) {++reused_layers;ts_mark(k,2+L);continue;}
+            layer_base[L]=draws && kind!=VG_KIND_SPRITE?p.layer_base[L]:0;
             if(draws) {
-                const Pass &s=passes[kind==VG_KIND_SCROLL?P_LAYER:kind==VG_KIND_ROT?P_ROT:P_SPRITE];
+                const int plain=kind!=VG_KIND_SPRITE?plain_header(d+hb):0;
+                if(kind!=VG_KIND_SPRITE) {if(plain==2)++plain_layers;else if(plain)++nofx_layers;else ++generic_layers;}
+                const Pass &s=passes[kind==VG_KIND_SCROLL?(plain==2?P_LAYER_PLAIN:plain?P_LAYER_NOFX:P_LAYER):
+                                     kind==VG_KIND_ROT?(plain==2?P_ROT_PLAIN:plain?P_ROT_NOFX:P_ROT):P_SPRITE];
                 set_target(layers[L],width,rows);
                 use(s);bind_common(s,k);
                 GX2SetPixelUniformReg(s.ps_hdr,VG_HDR_WORDS,d+hb);
@@ -348,8 +369,11 @@ void draw(Packet &k) {
         use(c);bind_common(c,k);
         GX2SetPixelUniformReg(c.ps_hdr,VG_HDR_WORDS,d+chb);
         if(c.ps_dbg>=0) {const int32_t dbg[4]={mgx_vg_debug%100==98||mgx_vg_debug%100==99?0:mgx_vg_debug%100,0,0,0};GX2SetPixelUniformReg(c.ps_dbg,4,dbg);}
-        size_uniform(c,float(output.surface.width),float(output.surface.height),float(w),0);
-        GX2DrawEx(GX2_PRIMITIVE_MODE_QUADS,h*4,0,1);
+        /* 79: only the rows of this field (COMPOSE_VS): first + n * step */
+        const unsigned first=d[chb+H_C_ILLINE]<h?d[chb+H_C_ILLINE]:0,step=d[chb+H_C_ILINC]==2?2:1;
+        const unsigned drawn_rows=(h-first+step-1)/step;
+        size_uniform(c,float(output.surface.width),float(output.surface.height),float(w),float(first+1024*step));
+        GX2DrawEx(GX2_PRIMITIVE_MODE_QUADS,drawn_rows*4,0,1);
         flush_target(output);
         image_w=w;image_h=h;
         have_image=true;
@@ -584,9 +608,13 @@ bool vdp2_gpu_init() {
     GX2InitTextureRegs(&output_tex);
     if(swap_set) {
         if(!load(passes[P_LAYER],vg_layer_swap_gsh,true) || !load(passes[P_ROT],vg_rot_swap_gsh,true) || !load(passes[P_SPRITE],vg_sprite_swap_gsh,true) ||
-           !load(passes[P_COMPOSE],vg_compose_swap_gsh,true) || !load(passes[P_MASK],vg_mask_swap_gsh,false)){fail_step=__LINE__;goto fail;}
+           !load(passes[P_COMPOSE],vg_compose_swap_gsh,true) || !load(passes[P_MASK],vg_mask_swap_gsh,false) ||
+           !load(passes[P_LAYER_PLAIN],vg_layer_plain_swap_gsh,true) || !load(passes[P_ROT_PLAIN],vg_rot_plain_swap_gsh,true) ||
+           !load(passes[P_LAYER_NOFX],vg_layer_nofx_swap_gsh,true) || !load(passes[P_ROT_NOFX],vg_rot_nofx_swap_gsh,true)){fail_step=__LINE__;goto fail;}
     } else if(!load(passes[P_LAYER],vg_layer_gsh,true) || !load(passes[P_ROT],vg_rot_gsh,true) || !load(passes[P_SPRITE],vg_sprite_gsh,true) ||
-       !load(passes[P_COMPOSE],vg_compose_gsh,true) || !load(passes[P_MASK],vg_mask_gsh,false)){fail_step=__LINE__;goto fail;}
+       !load(passes[P_COMPOSE],vg_compose_gsh,true) || !load(passes[P_MASK],vg_mask_gsh,false) ||
+       !load(passes[P_LAYER_PLAIN],vg_layer_plain_gsh,true) || !load(passes[P_ROT_PLAIN],vg_rot_plain_gsh,true) ||
+       !load(passes[P_LAYER_NOFX],vg_layer_nofx_gsh,true) || !load(passes[P_ROT_NOFX],vg_rot_nofx_gsh,true)){fail_step=__LINE__;goto fail;}
 #ifdef MERCURYGX2_VG_CHECK
     if(!load(passes[P_DIFF],vg_diff_gsh,true)){fail_step=__LINE__;goto fail;}
     if(!target(check,check_tex,GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8,704,512,GX2_TILE_MODE_LINEAR_ALIGNED)){fail_step=__LINE__;goto fail;}
@@ -659,9 +687,9 @@ const GX2Texture *vdp2_gpu_check(const GX2Texture *ref,unsigned width,unsigned h
 #endif
 extern "C" void mgx_vg_session_reset(void) {have_image=false;}
 void vdp2_gpu_joined() {for(auto &k:packets)if(k.state==INFLIGHT) {ts_collect(k);k.state=FREE;}}
-void vdp2_gpu_pass_stats(uint64_t out[12]) {
+void vdp2_gpu_pass_stats(uint64_t out[15]) {
     for(unsigned i=0;i<TS_COUNT;++i)out[i]=pass_us[i];
-    out[0]=pass_frames;out[9]=clears_done;out[10]=clears_skipped;out[11]=0;
+    out[0]=pass_frames;out[9]=clears_done;out[10]=clears_skipped;out[11]=plain_layers;out[12]=nofx_layers;out[13]=generic_layers;out[14]=reused_layers;
 }
 Vdp2GpuStats vdp2_gpu_stats() {return {stats_begins,stats_submits,stats_images,stats_described,stats_waits,ready && !disabled,checks_done,checks_bad,mode_name};}
 void vdp2_gpu_shutdown() {

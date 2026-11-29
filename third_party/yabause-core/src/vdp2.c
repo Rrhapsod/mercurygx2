@@ -32,6 +32,15 @@
 #include "vdp1.h"
 #include "yabause.h"
 #include "movie.h"
+#include <string.h>
+#ifdef MERCURYGX2_VDP2_BYTE_WRITE
+/* MercuryGX2 76: a byte write to a register merges the byte into the
+ * register's word (Ymir, YabaSanshiro); upstream dropped it (Resident Evil's
+ * menu text: sprite priority PRISA written by bytes). Most registers are
+ * write-only, so the word is the last one written (reset: 0). */
+static u16 mercury_vdp2_written[0x100];
+unsigned long long mercury_vdp2_byte_writes; /* log/test */
+#endif
 #include "osdcore.h"
 
 u8 * Vdp2Ram;
@@ -282,6 +291,9 @@ void Vdp2DeInit(void) {
 //////////////////////////////////////////////////////////////////////////////
 
 void Vdp2Reset(void) {
+#ifdef MERCURYGX2_VDP2_BYTE_WRITE
+   memset(mercury_vdp2_written, 0, sizeof(mercury_vdp2_written));
+#endif
    Vdp2Regs->TVMD = 0x0000;
    Vdp2Regs->EXTEN = 0x0000;
    Vdp2Regs->TVSTAT = Vdp2Regs->TVSTAT & 0x1;
@@ -659,12 +671,24 @@ u32 FASTCALL Vdp2ReadLong(u32 addr) {
 void FASTCALL Vdp2WriteByte(u32 addr, UNUSED u8 val) {
    LOG("VDP2 register byte write = %08X\n", addr);
    addr &= 0x1FF;
+#ifdef MERCURYGX2_VDP2_BYTE_WRITE
+   {
+      const u32 shift = (~addr & 1) * 8;
+      u16 w = mercury_vdp2_written[addr >> 1];
+      w = (u16)((w & ~(0xFF << shift)) | ((u16)val << shift));
+      ++mercury_vdp2_byte_writes;
+      Vdp2WriteWord(addr & 0x1FE, w);
+   }
+#endif
 }
 
 //////////////////////////////////////////////////////////////////////////////
 
 void FASTCALL Vdp2WriteWord(u32 addr, u16 val) {
    addr &= 0x1FF;
+#ifdef MERCURYGX2_VDP2_BYTE_WRITE
+   mercury_vdp2_written[addr >> 1] = val;
+#endif
 
    switch (addr)
    {

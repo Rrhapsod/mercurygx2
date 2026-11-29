@@ -6,6 +6,7 @@
 #include "platform/wiiu/input.h"
 #include "net/cover_fetch.h"
 #include "net/https.h"
+#include "net/update.h"
 #include "ui/app.h"
 #include <coreinit/thread.h>
 #include <atomic>
@@ -24,7 +25,12 @@ public:
     // Menu buttons of a poll (GamePad + Pro Controllers), for the pause chord.
     static uint32_t buttons(const Input &input, bool held);
     // 72: a game starts: stop the cover downloads (the thread ends by itself).
-    void cancel_downloads() {fetch_.cancel();}
+    void cancel_downloads() {fetch_.cancel();updater_.cancel();}
+    // 0.3.0: replace the app file with the downloaded update and start it
+    // again through the Aroma homebrew loader. False (why says why) when it
+    // could not; true when the restart is under way (leave the main loop).
+    bool install_update(std::string &why);
+    void relaunch();
 
 private:
     ui::Font font_;
@@ -32,17 +38,27 @@ private:
     std::unique_ptr<ui::App> app_;
     uint64_t last_ticks_=0;
     bool first_=true;
-    /* cover downloads: OS thread on core 0 (connect, TLS, SD writes) */
+    /* network jobs (cover downloads, update check and download): one OS
+       thread on core 0 at a time (connect, TLS, SD writes) */
+    enum Job {JobCovers, JobCheck, JobDownload};
+    bool start_job(Job job);
     void start_covers();
     void poll_covers();
-    static int covers_entry(int argc, const char **argv);
+    void update_action();          // the Settings row was pressed
+    void poll_update();
+    static int net_entry(int argc, const char **argv);
     net::Https https_;
     net::CoverFetch fetch_;
+    net::Updater updater_;
+    Job job_=JobCovers;
     OSThread thread_{};
     std::unique_ptr<uint8_t[]> stack_;
-    bool thread_live_=false, https_ready_=false;
-    std::atomic<int> phase_{0}; // 0 idle, 1 connecting, 2 fetching, 3 finished
-    std::string net_error_, paths_covers_;
+    bool thread_live_=false, https_ready_=false, auto_checked_=false, auto_check_=false, covers_wanted_=false, update_test_=false;
+    std::atomic<int> phase_{0}; // covers: 0 idle, 1 connecting, 2 fetching, 3 finished
+    std::string net_error_, paths_covers_, version_, update_target_;
+    uint64_t start_ticks_=0;
+    int update_shown_=-1;
+    const ui::Settings *settings_=nullptr;
 };
 
 }

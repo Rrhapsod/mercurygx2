@@ -1058,6 +1058,32 @@ void scu_insert_dma(u32 read_reg, u32 write_reg, u32 count_reg, u32 add_reg, u32
 void adjust_ra0_wa0(struct QueuedDma * dma)
 {
    scudspregs_struct * sc = ScuDsp;
+#ifdef MERCURYGX2_DSP_DMA_REGS
+   /* MercuryGX2 79: RA0/WA0 after a DSP DMA as Mednafen (ss/scu.inc DMAInstr):
+    * the register holds the address after the last transfer. Data RAM ->
+    * external: (1 << add) & ~1 bytes per long (per halfword on the B-bus),
+    * WA0 = (end + 2) >> 2; external -> data RAM: 0 or 4 bytes per long on the
+    * A-bus/work RAM (add bit 1), 4 on the B-bus, RA0 = end >> 2. Yabause's
+    * table added 1 for add 0 (the destination crept 4 bytes per DMA) and
+    * fell short for adds of 8 and up. The data moves the same either way.
+    * Physical 74/replay: Marvel's DSP wrote past its output area onto the
+    * VDP1 command queue pointer (sprite holes, then Seta error 5). */
+   {
+      const u32 mode = dma->dsp_add_setting & 7, count = dma->dsp_orig_count ? dma->dsp_orig_count : 256;
+      const u32 addr = dma->dsp_address & 0x07FFFFFF;
+      const int wram = addr >= 0x06000000, bbus = addr >= 0x05A00000 && addr < 0x06000000;
+      if (addr < 0x02000000) return; /* no bus: Mednafen leaves the register */
+      if (dma->dsp_dma_type == 1 || dma->dsp_dma_type == 3) {
+         const u32 amount = bbus ? 4 : ((1u << (mode & 2)) & ~1u);
+         sc->RA0 = (addr + count * amount) >> 2;
+      } else if (dma->dsp_dma_type == 2 || dma->dsp_dma_type == 4) {
+         const u32 amount = (1u << mode) & ~1u;
+         sc->WA0 = (addr + count * amount * (bbus ? 2u : 1u) + 2) >> 2;
+      }
+      (void)wram;
+      return;
+   }
+#endif
 
    int is_a_bus = ((dma->dsp_address & 0x0F000000) >= 0x02000000 &&
       (dma->dsp_address & 0x0FF00000) <= 0x05800000);
@@ -1667,6 +1693,30 @@ static u32 readgensrc(u8 num)
 
 //////////////////////////////////////////////////////////////////////////////
 
+#ifdef MERCURYGX2_DEBUG_WRAM_WATCH
+static void mgx_dsp_wa0_debug(const char *how, u32 val)
+{
+   static u32 w = 1;static int dumped;
+   if (w == 1) { const char *e = getenv("MGX_WRAM_WATCH"); w = e ? (u32)strtoul(e, NULL, 16) & 0x07FFFFFC : 0; }
+   {  static u32 lo = 1, hi;
+      if (lo == 1) { const char *r = getenv("MGX_DSP_RANGE"); lo = hi = 0; if (r) { char *e; lo = (u32)strtoul(r, &e, 16); if (*e == ':') hi = (u32)strtoul(e + 1, NULL, 16); } }
+      const u32 a = (val << 2) & 0x07FFFFFF;
+      if (!(hi && a >= lo && a < hi) && (!w || a + 64 < w || a > w)) return;
+   }
+   fprintf(stderr, "DSPWA0 %s val=%08x addr=%08x dsp_pc=%02x CT=%u,%u,%u,%u RA0=%08x\n", how, (unsigned)val, (unsigned)((val << 2) & 0x07FFFFFF),
+      (unsigned)ScuDsp->PC, ScuDsp->CT[0], ScuDsp->CT[1], ScuDsp->CT[2], ScuDsp->CT[3], (unsigned)ScuDsp->RA0);
+   if (!dumped++) {
+      int k, b;
+      for (k = 0; k < 256; k += 4) fprintf(stderr, "DSPPROG %02x %08x %08x %08x %08x\n", k, (unsigned)ScuDsp->ProgramRam[k], (unsigned)ScuDsp->ProgramRam[k+1], (unsigned)ScuDsp->ProgramRam[k+2], (unsigned)ScuDsp->ProgramRam[k+3]);
+      for (b = 0; b < 4; ++b) for (k = 0; k < 64; k += 8) fprintf(stderr, "DSPMD %u %02x %08x %08x %08x %08x %08x %08x %08x %08x\n", b, k,
+         (unsigned)ScuDsp->MD[b][k], (unsigned)ScuDsp->MD[b][k+1], (unsigned)ScuDsp->MD[b][k+2], (unsigned)ScuDsp->MD[b][k+3],
+         (unsigned)ScuDsp->MD[b][k+4], (unsigned)ScuDsp->MD[b][k+5], (unsigned)ScuDsp->MD[b][k+6], (unsigned)ScuDsp->MD[b][k+7]);
+   }
+}
+#define MGX_WA0_DEBUG(how, v) mgx_dsp_wa0_debug((how), (v))
+#else
+#define MGX_WA0_DEBUG(how, v) ((void)0)
+#endif
 static void writed1busdest(u8 num, u32 val)
 {
    switch(num) { 
@@ -1700,7 +1750,7 @@ static void writed1busdest(u8 num, u32 val)
           ScuDsp->RA0 = val;
           return;
       case 0x7:
-          ScuDsp->WA0 = val;
+          MGX_WA0_DEBUG("d1bus", val);ScuDsp->WA0 = val;
           return;
       case 0xA:
           ScuDsp->LOP = (u16)val;
@@ -1761,7 +1811,7 @@ static void writeloadimdest(u8 num, u32 val)
           return;
       case 0x7: // WA0
           val = (val & 0x1FFFFFF);
-          ScuDsp->WA0 = val;
+          MGX_WA0_DEBUG("mvi", val);ScuDsp->WA0 = val;
           return;
       case 0xA: // LOP
           ScuDsp->LOP = (u16)val;
@@ -1847,7 +1897,19 @@ void scu_insert_dsp_dma(struct QueuedDma *dma)
    int i = 0;
    if (dma->count == 0)
       dma->count = dma->dsp_orig_count = 256;
-
+#ifdef MERCURYGX2_DEBUG_WRAM_WATCH
+   {  /* diagnosis only: DSP DMAs whose range covers MGX_WRAM_WATCH */
+      static u32 w = 1;
+      if (w == 1) { const char *e = getenv("MGX_WRAM_WATCH"); w = e ? (u32)strtoul(e, NULL, 16) & 0x07FFFFFC : 0; }
+      const u32 a = dma->dsp_address & 0x07FFFFFF, span = dma->count * 4 * (dma->dsp_add_setting > 2 ? (1u << (dma->dsp_add_setting - 2)) : 1);
+      static u32 lo = 1, hi;
+      if (lo == 1) { const char *r = getenv("MGX_DSP_RANGE"); lo = hi = 0; if (r) { char *e; lo = (u32)strtoul(r, &e, 16); if (*e == ':') hi = (u32)strtoul(e + 1, NULL, 16); } }
+      if ((w && w >= a && w < a + span + 4) || (hi && a >= lo && a < hi))
+         fprintf(stderr, "DSPDMA type=%u bank=%u addr=%08x count=%u add=%u dsp_pc=%02x RA0=%08x WA0=%08x CT=%u,%u,%u,%u\n", (unsigned)dma->dsp_dma_type,
+            (unsigned)dma->dsp_bank, (unsigned)a, (unsigned)dma->count, (unsigned)dma->dsp_add_setting, (unsigned)ScuDsp->PC,
+            (unsigned)ScuDsp->RA0, (unsigned)ScuDsp->WA0, ScuDsp->CT[0], ScuDsp->CT[1], ScuDsp->CT[2], ScuDsp->CT[3]);
+   }
+#endif
    dma->dsp_bus = dsp_get_bus(dma->dsp_address);
 
    ScuRegs->DSTA |= 1;
@@ -3827,6 +3889,10 @@ void scu_dsp_int_set_data_address(u32 val)
 
 void scu_dsp_int_set_data_ram_data(u32 val)
 {
+#ifdef MERCURYGX2_DEBUG_WRAM_WATCH
+   if (ScuDsp->ProgControlPort.part.EX && getenv("MGX_DSP_RANGE"))
+      fprintf(stderr, "DSPDROP data write while running page=%u addr=%02x val=%08x dsp_pc=%02x\n", (unsigned)ScuDsp->DataRamPage, (unsigned)ScuDsp->DataRamReadAddress, (unsigned)val, (unsigned)ScuDsp->PC);
+#endif
    if (!ScuDsp->ProgControlPort.part.EX) {
       ScuDsp->MD[ScuDsp->DataRamPage][ScuDsp->DataRamReadAddress] = val;
       ScuDsp->DataRamReadAddress++;
@@ -3835,6 +3901,9 @@ void scu_dsp_int_set_data_ram_data(u32 val)
 
 void scu_dsp_int_set_program_control(u32 val)
 {
+#ifdef MERCURYGX2_DEBUG_WRAM_WATCH
+   if (getenv("MGX_DSP_RANGE") && ((val >> 16) & 1)) fprintf(stderr, "DSPSTART val=%08x was_running=%u dsp_pc=%02x\n", (unsigned)val, (unsigned)ScuDsp->ProgControlPort.part.EX, (unsigned)ScuDsp->PC);
+#endif
    ScuDsp->ProgControlPort.all = (ScuDsp->ProgControlPort.all & 0x00FC0000) | (val & 0x060380FF);
 
    if (ScuDsp->ProgControlPort.part.LE) {

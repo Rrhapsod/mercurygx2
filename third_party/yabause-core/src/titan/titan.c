@@ -288,11 +288,23 @@ static u32 TitanBlendPixelsTop(u32 top, u32 bottom)
    return TitanCreatePixel(0x3F, tr + br, tg + bg, tb + bb);
 }
 
+static INLINE int FASTCALL TitanTransBit(u32 pixel)
+{
+#if defined WORDS_BIGENDIAN
+   /* MercuryGX2 76: the alpha byte (color calculation flag 0x80) is the low
+      byte here; bit 31 is the top bit of blue (add/bottom modes then blended
+      by blue >= 0x80: NiGHTS' sky stayed black under the cloud layer) */
+   return pixel & 0x80;
+#else
+   return pixel & 0x80000000;
+#endif
+}
+
 static u32 TitanBlendPixelsBottom(u32 top, u32 bottom)
 {
    u8 alpha, ralpha, tr, tg, tb, br, bg, bb;
 
-   if ((top & 0x80000000) == 0) return top;
+   if (!TitanTransBit(top)) return top; /* MercuryGX2 76: flag of either byte order */
 
    alpha = (TitanGetAlpha(bottom) << 2) + 3;
    ralpha = 0xFF - alpha;
@@ -329,10 +341,6 @@ static INLINE int FASTCALL TitanTransAlpha(u32 pixel)
    return TitanGetAlpha(pixel) < 0x3F;
 }
 
-static INLINE int FASTCALL TitanTransBit(u32 pixel)
-{
-   return pixel & 0x80000000;
-}
 
 static u32 TitanDigPixel(int pos, int y)
 {

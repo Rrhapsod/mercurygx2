@@ -42,6 +42,11 @@ SCU_DSP_IDLE ?= 0
 DSP_IDLE_DMA ?= 0
 VDP1_FIELD_SKIP ?= 0
 VG_CORE0 ?= 0
+SOUND_STEAL ?= 0
+DSP_DMA_REGS ?= 0
+VDP2_BYTE_WRITE ?= 0
+SPRITE_LINE_PRIO ?= 0
+SOUND_DIRECT ?= 0
 VDP1_ASYNC ?= 0
 VDP1_DIRTY ?= 0
 VDP2_ASYNC ?= 0
@@ -421,7 +426,7 @@ ifeq ($(GUI),1)
 # 71: menu (src/ui, platform-free; src/platform/wiiu/menu.cpp) instead of the text screen
 SOURCES += src/ui/canvas.cpp src/ui/font.cpp src/ui/image.cpp src/ui/settings.cpp src/ui/catalog.cpp src/ui/logo.cpp src/ui/app.cpp src/platform/wiiu/menu.cpp
 # 72: cover downloads (HTTPS with the vendored Mbed TLS, Mozilla roots embedded)
-SOURCES += src/net/https.cpp src/net/cover_fetch.cpp
+SOURCES += src/net/https.cpp src/net/cover_fetch.cpp src/net/update.cpp
 MBEDTLS_FLAGS := -DMBEDTLS_CONFIG_FILE=\"net/mgx_mbedtls_config.h\" -Isrc -isystem third_party/mbedtls/include
 MBEDTLS_OBJECTS := $(patsubst %.c,$(BUILD)/%.o,$(wildcard third_party/mbedtls/library/*.c))
 OBJECTS_EXTRA += $(MBEDTLS_OBJECTS) $(BUILD)/cacert_pem.o
@@ -837,6 +842,38 @@ $(error VG_CORE0 moves the VG_ASYNC job)
 endif
 CPPFLAGS += -DMERCURYGX2_VG_CORE0=1
 endif
+# 79: when the sound worker has not started the posted scanline job (the
+# describe job of VG_CORE0 preempts it on core 0), the owner runs it itself
+ifeq ($(SOUND_STEAL),1)
+ifneq ($(SOUND_CORE),1)
+$(error SOUND_STEAL needs SOUND_CORE)
+endif
+CPPFLAGS += -DMERCURYGX2_SOUND_STEAL=1
+CORE_PROFILE_OPTION += --feature SOUND_STEAL
+endif
+# 79: SCU DSP DMA leaves RA0/WA0 at the address after the transfer (Mednafen);
+# Yabause's table made Marvel's DSP output creep over its VDP1 queue pointer
+ifeq ($(DSP_DMA_REGS),1)
+CPPFLAGS += -DMERCURYGX2_DSP_DMA_REGS=1
+CORE_PROFILE_OPTION += --feature DSP_DMA_REGS
+endif
+# 76: byte writes to VDP2 registers merge into the register word (dropped upstream; Resident Evil menu text)
+ifeq ($(VDP2_BYTE_WRITE),1)
+CPPFLAGS += -DMERCURYGX2_VDP2_BYTE_WRITE=1
+CORE_PROFILE_OPTION += --feature VDP2_BYTE_WRITE
+endif
+# 76: sprite priorities / color calculation ratios read per line (Resident Evil menu text)
+ifeq ($(SPRITE_LINE_PRIO),1)
+CPPFLAGS += -DMERCURYGX2_SPRITE_LINE_PRIO=1
+CORE_PROFILE_OPTION += --feature SPRITE_LINE_PRIO
+endif
+# 79: sound straight to AX at full speed (rate kept by the AX resampler), time stretch only when slower
+ifeq ($(SOUND_DIRECT),1)
+ifneq ($(SOUND),1)
+$(error SOUND_DIRECT needs SOUND)
+endif
+CPPFLAGS += -DMERCURYGX2_SOUND_DIRECT=1
+endif
 ifeq ($(VDP1_FIELD_SKIP),1)
 ifneq ($(VDP1_EXACT),1)
 $(error VDP1_FIELD_SKIP is a VDP1_EXACT path)
@@ -1006,14 +1043,14 @@ CPPFLAGS += -DMERCURYGX2_VDP1_SPANS=1
 CORE_PROFILE_OPTION += --vdp1-spans
 endif
 
-# Release (0.2.0): the option set tested on the console (game build 71, with
+# Release (0.3.0): the option set tested on the console (game build 76, with
 # the menu). Each option is described in docs/build.md; the diagnostic ones
 # write nothing unless the log is turned on in Settings.
 # CAFEGLSL=<glslcompiler>: shader compiler outside this workspace (tools/cafeglsl).
-RELEASE_OPTIONS := BIOS_PROBE=38 MATCH_TRACE=1 PLAN_RUNS=1 COMPOSE_SPANS=1 VDP1_LINES=1 VDP1_SPANS=1 FAST_RAM=1 TILE_LINKS=1 CELL_MEMO=1 FRAME_SKIP=1 LOG_BATCH=1 DELAY_LOOPS=1 SPRITE_DIRECT=1 VRAM_TRACK=1 SETA_FASTPATH=1 SETA_DEVICE_READ=1 SCU_DMA_IDLE=1 LOG_ROTATE=1 PRESENT_ASYNC=1 DELAY_SLICE=1 SETA_LINKS=1 QUAD_TABLES=1 LOG_UDP_FALLBACK=1 CELL_PAGES=1 SOUND=1 CDDA_RESET=1 CELL_NAMES=1 CS2_WORD_DATA=1 CACHE_PURGE4=1 SETA_LDC_IRQ=1 SETA_CYCLES=1 SCSP_EGHOLD=1 SCU_DSP_IDLE=1 DSP_IDLE_DMA=1 VDP1_FIELD_SKIP=1 VG_CORE0=1 POLL_LOOPS=1 CART_AUTO=1 VDP2_REJECTS=1 VDP1_ASYNC=1 VDP1_DIRTY=1 SH2_BOOST=1 SETA_STORE_RUNS=1 VDP2_GPU=1 IDLE_LOOPS=1 VDP1_EXACT=1 SOUND_CORE=1 SETA_CODE_MAP=1 CD_SEEK=1 DISC_AHEAD=1 SCU_DMA_FAST=1 SCU_DSP_DMA_NOW=1 LOG_WORKER=1 CORE_LOAD=1 LOOP_COSTS=1 VG_ASYNC=1 GUI=1
+RELEASE_OPTIONS := BIOS_PROBE=38 MATCH_TRACE=1 PLAN_RUNS=1 COMPOSE_SPANS=1 VDP1_LINES=1 VDP1_SPANS=1 FAST_RAM=1 TILE_LINKS=1 CELL_MEMO=1 FRAME_SKIP=1 LOG_BATCH=1 DELAY_LOOPS=1 SPRITE_DIRECT=1 VRAM_TRACK=1 SETA_FASTPATH=1 SETA_DEVICE_READ=1 SCU_DMA_IDLE=1 LOG_ROTATE=1 PRESENT_ASYNC=1 DELAY_SLICE=1 SETA_LINKS=1 QUAD_TABLES=1 LOG_UDP_FALLBACK=1 CELL_PAGES=1 SOUND=1 CDDA_RESET=1 CELL_NAMES=1 CS2_WORD_DATA=1 CACHE_PURGE4=1 SETA_LDC_IRQ=1 SETA_CYCLES=1 SCSP_EGHOLD=1 SCU_DSP_IDLE=1 DSP_IDLE_DMA=1 VDP1_FIELD_SKIP=1 VG_CORE0=1 SOUND_STEAL=1 SOUND_DIRECT=1 VDP2_BYTE_WRITE=1 SPRITE_LINE_PRIO=1 POLL_LOOPS=1 CART_AUTO=1 VDP2_REJECTS=1 VDP1_ASYNC=1 VDP1_DIRTY=1 SH2_BOOST=1 SETA_STORE_RUNS=1 VDP2_GPU=1 IDLE_LOOPS=1 VDP1_EXACT=1 SOUND_CORE=1 SETA_CODE_MAP=1 CD_SEEK=1 DISC_AHEAD=1 SCU_DMA_FAST=1 SCU_DSP_DMA_NOW=1 LOG_WORKER=1 CORE_LOAD=1 LOOP_COSTS=1 VG_ASYNC=1 GUI=1
 .PHONY: release
 release:
-	$(MAKE) $(RELEASE_OPTIONS) BUILD=build-wiiu-release DIST_SD=dist-release/sd BUILD_PROFILE=release-0.2.0
+	$(MAKE) $(RELEASE_OPTIONS) BUILD=build-wiiu-release DIST_SD=dist-release/sd BUILD_PROFILE=release-0.3.0
 
 ifeq ($(GUI),1)
 $(BUILD)/src/net/https.o: CPPFLAGS += $(MBEDTLS_FLAGS)

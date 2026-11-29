@@ -230,8 +230,24 @@ u32 FASTCALL HighWramMemoryReadLong(u32 addr)
 
 //////////////////////////////////////////////////////////////////////////////
 
+#ifdef MERCURYGX2_DEBUG_WRAM_WATCH
+/* Diagnosis only (never in a product build): MGX_WRAM_WATCH=hexaddr reports
+ * every write that touches that long, with the callers' addresses. */
+#include <stdlib.h>
+static void mgx_wram_watch(u32 addr, unsigned size, u32 val, void *ra0, void *ra1)
+{
+   static u32 w = 1;
+   if (w == 1) { const char *e = getenv("MGX_WRAM_WATCH"); w = e ? (u32)strtoul(e, NULL, 16) & 0xFFFFC : 0; }
+   if (w && (addr & 0xFFFFF) + size > w && (addr & 0xFFFFF) < w + 4)
+      fprintf(stderr, "WRAMW addr=%08x size=%u val=%08x ra=%p,%p\n", (unsigned)addr, size, (unsigned)val, ra0, ra1);
+}
+#define MGX_WW(a, n, v) mgx_wram_watch((a), (n), (v), __builtin_return_address(0), __builtin_extract_return_addr(__builtin_return_address(0)))
+#else
+#define MGX_WW(a, n, v) ((void)0)
+#endif
 void FASTCALL HighWramMemoryWriteByte(u32 addr, u8 val)
 {
+   MGX_WW(addr, 1, val);
    T2WriteByte(HighWram, addr & 0xFFFFF, val);
    SETA_RAM_WRITE(0x06000000 | (addr & 0xfffff),1);
 }
@@ -240,6 +256,7 @@ void FASTCALL HighWramMemoryWriteByte(u32 addr, u8 val)
 
 void FASTCALL HighWramMemoryWriteWord(u32 addr, u16 val)
 {
+   MGX_WW(addr, 2, val);
    T2WriteWord(HighWram, addr & 0xFFFFF, val);
    SETA_RAM_WRITE(0x06000000 | (addr & 0xfffff),2);
 }
@@ -248,6 +265,7 @@ void FASTCALL HighWramMemoryWriteWord(u32 addr, u16 val)
 
 void FASTCALL HighWramMemoryWriteLong(u32 addr, u32 val)
 {
+   MGX_WW(addr, 4, val);
    T2WriteLong(HighWram, addr & 0xFFFFF, val);
    SETA_RAM_WRITE(0x06000000 | (addr & 0xfffff),4);
 }

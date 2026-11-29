@@ -34,7 +34,9 @@ struct Paths {
     std::string bios_dir, covers_dir, settings_file;
 };
 
-enum class ActionType {None, Boot, Exit, Resume, QuitGame, ScreenChanged, FrameskipChanged, DownloadCovers};
+// 0.3.0: Update = the Settings row (the platform checks, downloads or, when
+// the download is ready, answers InstallUpdate to the frontend).
+enum class ActionType {None, Boot, Exit, Resume, QuitGame, ScreenChanged, FrameskipChanged, DownloadCovers, Update, InstallUpdate};
 struct Action {
     ActionType type=ActionType::None;
     std::string disc, bios, name;
@@ -59,6 +61,10 @@ public:
     void set_cover_status(const std::string &status);
     void covers_changed();
     const Text &texts() const {return t_;}
+    // 0.3.0 updates: status text of the Settings row, and a notice on the
+    // game list when a new version was found (empty: none).
+    void set_update_status(const std::string &status);
+    void set_update_notice(const std::string &notice);
 
 private:
     enum class Screen {Splash, Browser, Settings, Folder, About, Pause, Dialog, Starting};
@@ -71,12 +77,12 @@ private:
     Screen screen_=Screen::Splash, dialog_return_=Screen::Browser;
     Catalog catalog_;
     std::vector<Hit> hits_;
-    Canvas background_;
-    bool background_ready_=false, dirty_=true, welcome_=false, settings_changed_=false;
+    Canvas background_, sky_;          // 0.3.0: sky with the big moon / without (splash)
+    bool background_ready_=false, sky_ready_=false, dirty_=true, welcome_=false, settings_changed_=false;
     double time_=0, splash_=0, anim_=0;
     int selected_=0, focus_=0, pause_focus_=0, folder_focus_=0, folder_top_=0;
     float scroll_=0;                 // carousel position / grid and list first row (animated)
-    std::string clock_, dialog_title_, dialog_text_, pause_game_, starting_name_, cover_status_;
+    std::string clock_, dialog_title_, dialog_text_, pause_game_, starting_name_, cover_status_, update_status_, update_notice_;
     std::string folder_path_;
     std::vector<Folder> folders_;
     unsigned folder_cues_=0;
@@ -89,7 +95,7 @@ private:
     bool touching_=false, touch_moved_=false, swallow_=false;
     int touch_x0_=0, touch_y0_=0, touch_last_y_=0;
     // covers: path -> image scaled for a size
-    struct CoverEntry {bool tried=false;Image original;std::map<int, Image> scaled;unsigned long long used=0;};
+    struct CoverEntry {bool tried=false;Image original;std::map<long, Image> scaled;unsigned long long used=0;};
     std::map<std::string, CoverEntry> covers_;
     unsigned long long cover_clock_=0;
 
@@ -111,7 +117,9 @@ private:
     void draw_header(Canvas &c, const std::string &title);
     void draw_hints(Canvas &c, const std::vector<std::pair<std::string, std::string>> &hints);
     void draw_card(Canvas &c, Rect r, const Game &g, unsigned opacity, bool focused);
-    void draw_badges(Canvas &c, int x, int y, const Game &g, int size);
+    void draw_badges(Canvas &c, int x, int y, const Game &g);
+    static int badges_width(const Game &g);
+    std::string display_name(const Game &g) const;
     void draw_browser(Canvas &c);
     void draw_carousel(Canvas &c);
     void draw_grid(Canvas &c);
@@ -122,9 +130,8 @@ private:
     void draw_pause(Canvas &c);
     void draw_dialog(Canvas &c);
     void draw_splash(Canvas &c);
-    void draw_logo(Canvas &c, int x, int y, int size, unsigned opacity);
     void draw_arrow(Canvas &c, int cx, int cy, int size, bool right, Color color);
-    const Image *cover(const Game &g, int size);
+    const Image *cover(const Game &g, int max_w, int max_h);
     std::string setting_value(int row) const;
 };
 

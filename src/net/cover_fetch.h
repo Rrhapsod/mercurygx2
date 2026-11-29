@@ -28,10 +28,14 @@ public:
     const std::string &error() const {return error_;}
 
     static std::string url_for(const std::string &name);
+    // 0.3.0: thumbnail name for a game name not found as is (empty: none)
+    static std::string best_match(const std::string &name, const std::vector<std::string> &files);
     static bool has_cover(const std::string &covers_dir, const std::string &name);
 
 private:
-    std::vector<std::string> names_;
+    bool load_index(Https &https);
+    std::vector<std::string> names_, index_;
+    bool index_loaded_=false;
     std::string dir_, error_;
     std::atomic<int> state_{Idle}, total_{0}, done_{0}, found_{0}, missing_{0}, failed_{0};
     std::atomic<bool> cancel_{false};

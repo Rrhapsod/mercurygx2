@@ -318,7 +318,7 @@ void mercury_saturn_set_sh2_boost(unsigned pct) { mercury_sh2_master_pct = pct <
 #endif
 #ifdef MERCURYGX2_SLICE_DIVISOR
 extern int mercury_slices_per_line;
-void mercury_saturn_set_slices(int per_line) { mercury_slices_per_line = per_line < 2 ? 2 : per_line > 10 ? 10 : per_line; }
+void mercury_saturn_set_slices(int per_line) { mercury_slices_per_line = per_line < 2 ? 2 : per_line > 40 ? 40 : per_line; } /* tests only (match_native.c); 76: up to 40 */
 #endif
 #ifdef MERCURYGX2_LINE_SLICES
 void mercury_saturn_set_line_slices(int enabled) { line_slices = enabled != 0; }

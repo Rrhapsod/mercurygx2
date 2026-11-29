@@ -626,7 +626,10 @@ static INLINE int Vdp2FetchPixel(vdp2draw_struct *info, int x, int y, u32 *color
          if (!(*dot & 0x8000) && info->transparencyenable) return 0;
          else
          {
-            *color = COLSAT2YAB16(0, *dot);
+            /* MercuryGX2 76: the callers convert with COLSAT2YAB32, so the
+               color is the Saturn 0xBBGGRR value, as from color RAM (the
+               big-endian COLSAT2YAB16/32 forms converted twice) */
+            *color = ((*dot & 0x1F) << 3) | ((*dot & 0x3E0) << 6) | ((*dot & 0x7C00) << 9);
             return 1;
          }
       case 4: // 32 BPP
@@ -634,7 +637,7 @@ static INLINE int Vdp2FetchPixel(vdp2draw_struct *info, int x, int y, u32 *color
          if (!(*dot & 0x80000000) && info->transparencyenable) return 0;
          else
          {
-            *color = COLSAT2YAB32(0, *dot);
+            *color = *dot & 0xFFFFFF;
             return 1;
          }
       default:
@@ -4313,6 +4316,23 @@ void VidsoftDrawSprite(Vdp2 * vdp2_regs, u8 * spr_window_mask, u8* vdp1_front_fr
             LoadLineParamsSprite(&info, i2 / 2, vdp2_lines);
          else
             LoadLineParamsSprite(&info, i2, vdp2_lines);
+#ifdef MERCURYGX2_SPRITE_LINE_PRIO
+         {  /* MercuryGX2 76: sprite priorities and color calculation ratios
+               of this line (Resident Evil's menu raises S0PRIN on the text
+               lines only); upstream used the registers of the frame. */
+            const Vdp2 *lr = Vdp2RestoreRegs(vdp2_interlace ? i2 / 2 : i2, vdp2_lines);
+            if (lr) {
+               prioritytable[0] = lr->PRISA & 0x7; prioritytable[1] = (lr->PRISA >> 8) & 0x7;
+               prioritytable[2] = lr->PRISB & 0x7; prioritytable[3] = (lr->PRISB >> 8) & 0x7;
+               prioritytable[4] = lr->PRISC & 0x7; prioritytable[5] = (lr->PRISC >> 8) & 0x7;
+               prioritytable[6] = lr->PRISD & 0x7; prioritytable[7] = (lr->PRISD >> 8) & 0x7;
+               colorcalctable[0] = ((~lr->CCRSA & 0x1F) << 1) + 1; colorcalctable[1] = ((~lr->CCRSA >> 7) & 0x3E) + 1;
+               colorcalctable[2] = ((~lr->CCRSB & 0x1F) << 1) + 1; colorcalctable[3] = ((~lr->CCRSB >> 7) & 0x3E) + 1;
+               colorcalctable[4] = ((~lr->CCRSC & 0x1F) << 1) + 1; colorcalctable[5] = ((~lr->CCRSC >> 7) & 0x3E) + 1;
+               colorcalctable[6] = ((~lr->CCRSD & 0x1F) << 1) + 1; colorcalctable[7] = ((~lr->CCRSD >> 7) & 0x3E) + 1;
+            }
+         }
+#endif
 
          if (vdp2_interlace)
          {
@@ -4331,8 +4351,13 @@ void VidsoftDrawSprite(Vdp2 * vdp2_regs, u8 * spr_window_mask, u8* vdp1_front_fr
          if (mercury_vg_desc) {
             if (output_y < VG_LINES) {
                const int lb = VG_LINE(TITAN_SPRITE, output_y);
+               int k;
                VgLineCommon(lb, i2, clip, &info);
                VgWs(lb + L_Y, y);
+               for (k = 0; k < 8; ++k) { /* 76: per line (SPRITE_LINE_PRIO) */
+                  VgWs(lb + L_SP_PRIO + k, prioritytable[k]);
+                  VgWs(lb + L_SP_CCT + k, colorcalctable[k]);
+               }
             }
          } else
 #endif
@@ -4615,13 +4640,19 @@ extern u32 mercury_vdp2_dirty[16];
 static u32 mercury_vg_hist[VG_HIST][16];
 static unsigned mercury_vg_serial = 0;
 unsigned long long mercury_vg_copied_kib;
-static void VgCopyVram(MgxVgPacket *pk)
+/* Returns nonzero when VDP2 RAM may differ from the previous snapshot (pages
+ * written since, or a full copy: the full copies also bound how long a layer
+ * buffer is reused). */
+static int VgCopyVram(MgxVgPacket *pk)
 {
    unsigned w, k;
+   int changed = 0;
    const unsigned n = ++mercury_vg_serial;
    memcpy(mercury_vg_hist[n % VG_HIST], mercury_vdp2_dirty, sizeof(mercury_vdp2_dirty));
    memset(mercury_vdp2_dirty, 0, sizeof(mercury_vdp2_dirty));
+   for (w = 0; w < 16; ++w) changed |= mercury_vg_hist[n % VG_HIST][w] != 0;
    if (mercury_vg_full || pk->vram_serial == 0 || n - pk->vram_serial >= VG_HIST || (n & 63) == 0) {
+      changed = 1;
       memcpy(pk->vram, Vdp2Ram, 0x80000);
       VG_FLUSH(pk->vram, 0x80000);
       mercury_vg_copied_kib += 512;
@@ -4642,6 +4673,7 @@ static void VgCopyVram(MgxVgPacket *pk)
       }
    }
    pk->vram_serial = n;
+   return changed;
 }
 #endif
 /* Word copies of the memories the per-pixel work reads, as of VBLANK-OUT.
@@ -4662,17 +4694,56 @@ static void VgSnapshotFb(MgxVgPacket *pk)
       for (k = 0; k < VG_FB_WORDS; ++k) pk->fb[k] = T1ReadLong(vdp1frontframebuffer, k * 4);
 #endif
 }
+static unsigned mercury_vg_content_gen;
 static void VgSnapshotVdp2(MgxVgPacket *pk)
 {
 #ifdef WORDS_BIGENDIAN
-   VgCopyVram(pk);
+   static u8 last_cram[0x1000];
+   int changed = VgCopyVram(pk);
+   if (memcmp(last_cram, Vdp2ColorRam, 0x1000) != 0) { memcpy(last_cram, Vdp2ColorRam, 0x1000); changed = 1; }
    memcpy(pk->cram, Vdp2ColorRam, 0x1000);
    VG_FLUSH(pk->cram, 0x1000);
+   if (changed) ++mercury_vg_content_gen;
 #else
    unsigned k;
    for (k = 0; k < VG_VRAM_WORDS; ++k) pk->vram[k] = T1ReadLong(Vdp2Ram, k * 4);
    for (k = 0; k < VG_CRAM_WORDS; ++k) pk->cram[k] = T2ReadLong(Vdp2ColorRam, k * 4);
+   ++mercury_vg_content_gen; /* no write tracking here: never reused */
 #endif
+   pk->content_gen = mercury_vg_content_gen;
+}
+/* 76: layer reuse. The last described words of each layer (header and rows,
+ * the words the per-pixel work can read) and the image that first had them;
+ * a layer whose words and memory are unchanged points at that image. Not for
+ * sprites (framebuffer) nor while the sprite window mask is rebuilt. */
+typedef char mercury_vg_used_check[(H_SP_DYST < VG_HDR_USED && L_P2 + R_LINESCREEN < VG_LINE_USED) ? 1 : -1];
+static u32 mercury_vg_last[6][VG_HDR_USED + 256 * VG_LINE_USED];
+static unsigned mercury_vg_last_gen[6], mercury_vg_last_base[6], mercury_vg_describe_id;
+unsigned long long mercury_vg_layers_same; /* log/test */
+static void VgLayerBases(MgxVgPacket *pk)
+{
+   int L, y;
+   const unsigned id = ++mercury_vg_describe_id ? mercury_vg_describe_id : ++mercury_vg_describe_id;
+   const int swe = pk->desc[VG_HDR(TITAN_SPRITE) + H_SP_SWE] != 0;
+   for (L = 0; L < 6; ++L) {
+      const u32 *hdr = pk->desc + VG_HDR(L);
+      const u32 kind = hdr[H_KIND];
+      u32 *last = mercury_vg_last[L];
+      int rows, same;
+      pk->layer_base[L] = 0;
+      if ((kind != VG_KIND_SCROLL && kind != VG_KIND_ROT) || swe) { mercury_vg_last_base[L] = 0; continue; }
+      rows = (int)hdr[H_ROWS] < 256 ? (int)hdr[H_ROWS] : 256;
+      same = mercury_vg_last_base[L] != 0 && mercury_vg_last_gen[L] == pk->content_gen &&
+             memcmp(last, hdr, VG_HDR_USED * 4) == 0;
+      for (y = 0; same && y < rows; ++y)
+         same = memcmp(last + VG_HDR_USED + y * VG_LINE_USED, pk->desc + VG_LINE(L, y), VG_LINE_USED * 4) == 0;
+      if (same) { pk->layer_base[L] = mercury_vg_last_base[L]; ++mercury_vg_layers_same; continue; }
+      memcpy(last, hdr, VG_HDR_USED * 4);
+      for (y = 0; y < rows; ++y) memcpy(last + VG_HDR_USED + y * VG_LINE_USED, pk->desc + VG_LINE(L, y), VG_LINE_USED * 4);
+      mercury_vg_last_gen[L] = pk->content_gen;
+      mercury_vg_last_base[L] = id;
+      pk->layer_base[L] = id;
+   }
 }
 #ifdef MERCURYGX2_VG_TIMING
 /* Test-only (PPC replay): time of each part of the VDP2 GPU job, in ns:
@@ -4704,6 +4775,7 @@ static void VgDescribeLayers(MgxVgPacket *pk)
    pk->height = vdp2height;
    pk->layer_rows = VgLayerRows();
    pk->mask_clear = (Vdp2Regs->SPCTL & 0x10) != 0;
+   VgLayerBases(pk);
    pk->described = 1;
 #ifdef MERCURYGX2_VG_ASYNC
    VG_FLUSH(pk->desc, 8 * VG_HDR_WORDS * 4);
@@ -4720,6 +4792,8 @@ static void VgBackLine(void)
    Vdp2DrawLineScreen();
 }
 unsigned long long mercury_vg_async_jobs, mercury_vg_async_sync; /* log only */
+extern int mgx_vg_pick_slot(void) __attribute__((weak)); /* video_workers.cpp (VG_CORE0) */
+static unsigned mercury_vg_slot = 2;
 static void MercuryVgJob(void *context)
 {
    MgxVgPacket *pk = (MgxVgPacket *)context;
@@ -4755,7 +4829,7 @@ static void MercuryVgJoin(void)
 {
    if (mercury_vg_pending) {
       MGX_PROFILE_BEGIN(MGX_PERF_VG_WAIT);
-      mgx_async_join_slot(2);
+      mgx_async_join_slot(mercury_vg_slot);
       mercury_vg_snap_on = 0;
       mercury_vg_pending = 0;
       MGX_PROFILE_END(MGX_PERF_VG_WAIT);
@@ -4793,7 +4867,10 @@ static void VgDescribe(void)
       mercury_vg_pending = 1;
       ++mercury_vg_async_jobs;
       MGX_PROFILE_END(MGX_PERF_VG_SNAPSHOT);
-      mgx_async_submit_slot(2, MercuryVgJob, pk);
+      /* 76: slot 2 (the sound core) or slot 3 (behind VDP1 on core 2), picked
+         from the VDP1 load; only where the job runs changes */
+      mercury_vg_slot = mgx_vg_pick_slot ? mgx_vg_pick_slot() : 2;
+      mgx_async_submit_slot(mercury_vg_slot, MercuryVgJob, pk);
       return;
    }
    ++mercury_vg_async_sync;
@@ -4994,6 +5071,14 @@ static int MercurySpriteDirectEligible(void)
    if((Vdp2Regs->WCTLC>>8)&0x20)return 0;            /* sprite window used as a window */
    if(Vdp2Regs->CCCTL&0x40)return 0;                 /* sprite color calculation */
    if((Vdp2Regs->LNCLEN>>5)&1)return 0;              /* line color screen insertion */
+#ifdef MERCURYGX2_SPRITE_LINE_PRIO
+   {  /* 76: one priority table per image here; lines with other ones take the ordinary path */
+      int k;
+      for(k=0;k<vdp2height && k<270;++k)
+         if(Vdp2Lines[k].PRISA!=Vdp2Regs->PRISA || Vdp2Lines[k].PRISB!=Vdp2Regs->PRISB ||
+            Vdp2Lines[k].PRISC!=Vdp2Regs->PRISC || Vdp2Lines[k].PRISD!=Vdp2Regs->PRISD)return 0;
+   }
+#endif
    Vdp2GetInterlaceInfo(&start_line,&line_increment);
    return start_line==0 && line_increment==1;
 }

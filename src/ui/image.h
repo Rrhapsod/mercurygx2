@@ -15,8 +15,9 @@ struct Image {
 
 // Loads a PNG or JPEG file; false (and an empty image) when it cannot.
 bool load_image(const std::string &path, Image &out);
-// Resized copy that covers w x h keeping the aspect (center crop), bilinear.
-Image cover_resize(const Image &src, int w, int h);
+// 0.3.0: resized copy that fits inside max_w x max_h keeping the aspect
+// (no crop); pixels are averaged over their area when shrinking.
+Image fit_resize(const Image &src, int max_w, int max_h);
 
 // The reason of the last failed load of an existing file (diagnostics).
 const std::string &image_last_error();

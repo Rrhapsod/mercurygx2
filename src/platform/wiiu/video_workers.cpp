@@ -54,7 +54,11 @@ int entry(int index,const char **) {
 #ifdef MERCURYGX2_VDP1_ASYNC
 /* Background slots: 0 = VDP1 drawing; with VDP2_ASYNC, 1 and 2 = the two
  * halves of the VDP2 row work (slot 1 also runs the serial tail layers). */
-#if defined(MERCURYGX2_VDP2_ASYNC) || defined(MERCURYGX2_VG_ASYNC)
+#if defined(MERCURYGX2_VG_ASYNC) && defined(MERCURYGX2_VG_CORE0)
+/* 76: slot 2 = the VDP2 describe job on core 0, slot 3 = the same job on
+   core 2 behind the VDP1 drawing (picked per image, mgx_vg_pick_slot) */
+constexpr unsigned async_slots=4;
+#elif defined(MERCURYGX2_VDP2_ASYNC) || defined(MERCURYGX2_VG_ASYNC)
 /* VG_ASYNC: slot 2 = the VDP2 describe job (core 2; slot 1 is unused). */
 constexpr unsigned async_slots=3;
 #else
@@ -167,7 +171,7 @@ extern "C" int mgx_video_workers_init() {
         /* 73: the VDP2 describe job (slot 2) on the third core (the sound
            worker's, core 0 on the console) instead of behind the VDP1 drawing
            on core 2: both run at once, the owner waits for the longer one */
-        const auto target=(i==1 || i==2)?(core+2)%3:(core+1)%3;
+        const auto target=(i==1 || i==2)?(core+2)%3:(core+1)%3; // 76: slot 3 on core 2 with VDP1
 #else
         const auto target=i==1?(core+2)%3:(core+1)%3;
 #endif
@@ -181,7 +185,7 @@ extern "C" int mgx_video_workers_init() {
         /* the owner's priority: the sound worker spins on that core one level
            lower and would starve a lower job; the describe preempts it for
            ~1-2 ms per frame (a sound wait of the owner at most that long) */
-        const int priority=OSGetThreadPriority(owner)+(i==2?0:1);
+        const int priority=OSGetThreadPriority(owner)+(i==2?0:i==3?2:1); // 76: slot 3 below VDP1
 #else
         const int priority=OSGetThreadPriority(owner)+(i==2?2:1);
 #endif
@@ -306,6 +310,24 @@ extern "C" void mgx_async_set_rows(int on,unsigned begin,unsigned end) {
 extern "C" void mgx_async_set_split(unsigned split) {async_split=split<16?16:split>240?240:split;}
 extern "C" unsigned mgx_async_last_us(unsigned slot) {return slot<async_slots?unsigned(async_slot[slot].last_us):0;}
 extern "C" int mgx_async_lazy() {return async_lazy;}
+#if defined(MERCURYGX2_VG_ASYNC) && defined(MERCURYGX2_VG_CORE0)
+/* 76: where the next VDP2 describe job runs. Core 0 also runs the sound
+   worker; core 2 the VDP1 drawing. 2D games (Guardian Heroes: ~7 ms of
+   describe per frame, VDP1 ~0) starved the sound on core 0 while core 2 was
+   idle; 3D games keep core 2 busy with VDP1. VDP1 working time since the
+   previous pick, over the elapsed time: below 25% -> core 2, above 40% ->
+   core 0 (between: unchanged). */
+extern "C" int mgx_vg_pick_slot() {
+    static uint64_t last_at=0,last_busy=0;static int slot=2;
+    const uint64_t now=now_us(),busy=async_slot[0].stats.busy_us;
+    if(last_at && now>last_at) {
+        const uint64_t pct=(busy-last_busy)*100/(now-last_at);
+        if(pct<25)slot=3;else if(pct>40)slot=2;
+    }
+    last_at=now;last_busy=busy;
+    return async_lazy?2:slot;
+}
+#endif
 extern "C" void mgx_async_stats_slot(unsigned slot,MgxAsyncStats *out) {if(out && slot<async_slots)*out=async_slot[slot].stats;}
 extern "C" int mgx_async_available() {return mgx_async_available_slot(0);}
 extern "C" void mgx_async_submit(MgxAsyncJob job,void *context) {mgx_async_submit_slot(0,job,context);}

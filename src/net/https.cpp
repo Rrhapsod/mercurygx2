@@ -116,11 +116,12 @@ std::string url_escape(const std::string &s) {
     return out;
 }
 
-int Https::get(const std::string &url, std::vector<uint8_t> &body, size_t max_bytes, const std::atomic<bool> *cancel) {
+int Https::get(const std::string &url, std::vector<uint8_t> &body, size_t max_bytes, const std::atomic<bool> *cancel,
+               Progress *progress, const char *accept) {
     std::string target=url;
     for(int hop=0;hop < 4;++hop) {
         std::string location;
-        const int status=get_once(target, body, max_bytes, location, cancel);
+        const int status=get_once(target, body, max_bytes, location, cancel, progress, accept);
         if((status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && !location.empty()) {
             target=location;
             continue;
@@ -132,7 +133,7 @@ int Https::get(const std::string &url, std::vector<uint8_t> &body, size_t max_by
 }
 
 int Https::get_once(const std::string &url, std::vector<uint8_t> &body, size_t max_bytes,
-                    std::string &location, const std::atomic<bool> *cancel) {
+                    std::string &location, const std::atomic<bool> *cancel, Progress *progress, const char *accept) {
     body.clear();
     if(!impl_->ready) {error_="not initialised";return -1;}
     if(url.compare(0, 8, "https://") != 0) {error_="only https";return -1;}
@@ -172,7 +173,8 @@ int Https::get_once(const std::string &url, std::vector<uint8_t> &body, size_t m
         }
     }
     const std::string request="GET " + path + " HTTP/1.1\r\nHost: " + host +
-        "\r\nUser-Agent: MercuryGX2\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n";
+        "\r\nUser-Agent: MercuryGX2\r\nAccept-Encoding: identity\r\n" + (accept ? std::string("Accept: ") + accept + "\r\n" : std::string()) +
+        "Connection: close\r\n\r\n";
     for(size_t sent=0;sent < request.size();) {
         rc=mbedtls_ssl_write(&ssl, reinterpret_cast<const unsigned char *>(request.data()) + sent, request.size() - sent);
         if(rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
@@ -216,8 +218,11 @@ int Https::get_once(const std::string &url, std::vector<uint8_t> &body, size_t m
                 if(!length.empty()) content_length=size_t(std::strtoull(length.c_str(), nullptr, 10));
                 if(status != 200) return done(status); /* redirects and errors: no body needed */
                 if(content_length != size_t(-1) && content_length > max_bytes) {error_="file too large";return done(-1);}
+                if(content_length != size_t(-1)) raw.reserve(header_end + content_length); /* one allocation for big files */
+                if(progress && content_length != size_t(-1)) progress->total=content_length;
             }
         }
+        if(progress && headers_done) progress->received=raw.size() - header_end;
         if(headers_done && raw.size() - header_end > max_bytes + (chunked ? 4096 : 0)) {error_="file too large";return done(-1);}
         if(headers_done && !chunked && content_length != size_t(-1) && raw.size() - header_end >= content_length) break;
     }

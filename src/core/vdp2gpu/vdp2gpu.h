@@ -28,6 +28,13 @@ typedef struct MgxVgPacket {
    int cpu_flushed;      /* VG_ASYNC: the core flushed what it wrote from the
                             CPU caches (each writer core, at writing); the
                             backend only invalidates the GPU caches */
+   /* 76 (layer reuse): content_gen changes whenever VDP2 RAM or color RAM
+      changed since the previous snapshot. layer_base[L] (described images)
+      names the first image whose layer L has the same descriptor words and
+      memory as this one (0: draw it anyway). A backend that drew image
+      layer_base[L] into its layer L buffer and nothing since may keep it. */
+   unsigned content_gen;
+   unsigned layer_base[6];
 } MgxVgPacket;
 
 /* Owner thread. NULL: no packet available (the image is not drawn). */

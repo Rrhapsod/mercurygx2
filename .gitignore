@@ -110,6 +110,8 @@
 !/src/net/cover_fetch.h
 !/src/net/https.cpp
 !/src/net/https.h
+!/src/net/update.cpp
+!/src/net/update.h
 !/src/platform/framebuffer.cpp
 !/src/platform/framebuffer.h
 !/src/platform/wiiu/boot_checkpoint.cpp
@@ -148,6 +150,7 @@
 !/src/ui/image.h
 !/src/ui/logo.cpp
 !/src/ui/logo.h
+!/src/ui/moon_sprite.inc
 !/src/ui/settings.cpp
 !/src/ui/settings.h
 !/src/ui/text.h

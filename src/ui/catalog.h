@@ -16,11 +16,19 @@ struct Game {
     std::string areas;     // IP.BIN area symbols ("JTUE..."), may be empty
 };
 
+// 0.3.0 "clean names": the name without the (...) and [...] tags of the
+// No-Intro/Redump style ("Sega Rally (USA)" -> "Sega Rally"); disc numbers
+// such as "(Disc 2)" are kept so the discs of one game stay apart.
+std::string clean_name(const std::string &name);
 // Region badge of a disc: J, U (also T = Asia NTSC), E, or several.
 std::string region_badge(const std::string &areas);
 // Saturn region code (1 Japan, 4 North America, 12 Europe) for an automatic
 // BIOS choice: the first area of the disc; Japan when unknown.
 unsigned region_for(const std::string &areas);
+// 0.3.0: regions to try for an automatic BIOS choice, best first: the
+// release region of the file name ("(USA)", "(Europe)", "(Japan)"...), then
+// North America, Japan, Europe; only regions the disc's area symbols accept.
+std::vector<unsigned> region_candidates(const std::string &areas, const std::string &name);
 // Reads the IP.BIN fields of a .cue's first data track. False when unreadable.
 bool read_disc_header(const std::string &cue, std::string &product, std::string &areas);
 

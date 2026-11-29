@@ -492,7 +492,11 @@ void profile_report(bool force) {
 #endif
 #ifdef MERCURYGX2_SOUND
     {MgxSoundStats s{};mgx_sound_stats(&s);
-     WHBLogPrintf("SOUND ready=%u error=%u samples=%llu underruns=%llu stretch_segments=%llu dropped=%llu min_tempo_x1000=%u",s.ready,s.error,n(s.samples),n(s.underruns),n(s.stretch_segments),n(s.dropped),s.min_ratio_x1000);}
+     WHBLogPrintf("SOUND ready=%u error=%u samples=%llu underruns=%llu stretch_segments=%llu dropped=%llu min_tempo_x1000=%u",s.ready,s.error,n(s.samples),n(s.underruns),n(s.stretch_segments),n(s.dropped),s.min_ratio_x1000);
+#ifdef MERCURYGX2_SOUND_DIRECT
+     WHBLogPrintf("SOUND DIRECT on=%u samples=%llu entries=%llu exits=%llu src_ppm=%d",s.direct,n(s.direct_samples),n(s.direct_entries),n(s.direct_exits),s.src_ppm);
+#endif
+     }
 #endif
 #ifdef MERCURYGX2_QUAD_TABLES
     {uint64_t v[4]={};mgx_vdp_gpu_quad_tables(v);
@@ -536,9 +540,9 @@ void profile_report(bool force) {
 #endif
 #ifdef MERCURYGX2_VG_ASYNC
     {
-        MgxAsyncStats g{};mgx_async_stats_slot(2,&g);
-        WHBLogPrintf("VG ASYNC jobs=%llu owner_describes=%llu waited=%llu core=%u busy_ms=%llu vram_copied_kib=%llu",
-            n(mercury_vg_async_jobs),n(mercury_vg_async_sync),n(g.waited),g.core,n(g.busy_us/1000),n(mercury_vg_copied_kib));
+        MgxAsyncStats g{},h{};mgx_async_stats_slot(2,&g);mgx_async_stats_slot(3,&h); // 76: slot 3 = core 2
+        WHBLogPrintf("VG ASYNC jobs=%llu owner_describes=%llu waited=%llu core=%u busy_ms=%llu vram_copied_kib=%llu core2_jobs=%llu core2_busy_ms=%llu core2_waited=%llu",
+            n(mercury_vg_async_jobs),n(mercury_vg_async_sync),n(g.waited),g.core,n(g.busy_us/1000),n(mercury_vg_copied_kib),n(h.jobs),n(h.busy_us/1000),n(h.waited));
     }
 #endif
     {   /* 70: SCU work since the previous report (DSP instructions, DMA ticks) */
@@ -552,7 +556,7 @@ void profile_report(bool force) {
     }
 #ifdef MERCURYGX2_SOUND_CORE
     {MgxSoundWorkerStats st;mgx_sound_worker_stats(&st);
-     WHBLogPrintf("SOUND CORE thread=%u jobs=%llu owner_waits=%llu sleeps=%llu core=%u",unsigned(MgxSoundAsync()),n(st.jobs),n(st.waits),n(st.sleeps),st.core);}
+     WHBLogPrintf("SOUND CORE thread=%u jobs=%llu owner_waits=%llu sleeps=%llu core=%u owner_ran=%llu wait_ms=%llu",unsigned(MgxSoundAsync()),n(st.jobs),n(st.waits),n(st.sleeps),st.core,n(st.stolen),n(st.wait_us/1000));}
 #endif
 #ifdef MERCURYGX2_CORE_LOAD
     {   /* 69: work per core over the wall time since the previous report.
@@ -587,13 +591,13 @@ void profile_report(bool force) {
         for(int k=0;k<3;++k)last_work[k]=work[k];
 #ifdef MERCURYGX2_VDP2_GPU
         {   /* 70: GPU time per pass (GPU clock), per measured frame */
-            static uint64_t last_gp[12];uint64_t gp[12];mercury::vdp2_gpu_pass_stats(gp);
+            static uint64_t last_gp[15];uint64_t gp[15];mercury::vdp2_gpu_pass_stats(gp);
             const uint64_t f=gp[0]-last_gp[0],pf=pw[7]-last_pw[7];
             auto per=[&](int i){return f?(gp[i]-last_gp[i])/f:0;};
-            if(f)WHBLogPrintf("GPU PASSES frames=%llu us_per_frame mask=%llu l0=%llu l1=%llu l2=%llu l3=%llu l4=%llu l5=%llu compose=%llu tv=%llu gamepad=%llu clears_done=%llu clears_skipped=%llu",
+            if(f)WHBLogPrintf("GPU PASSES frames=%llu us_per_frame mask=%llu l0=%llu l1=%llu l2=%llu l3=%llu l4=%llu l5=%llu compose=%llu tv=%llu gamepad=%llu clears_done=%llu clears_skipped=%llu layers_plain=%llu,nofx=%llu,generic=%llu,kept=%llu",
                 n(f),n(per(1)),n(per(2)),n(per(3)),n(per(4)),n(per(5)),n(per(6)),n(per(7)),n(per(8)),
-                n(pf?(pw[8]-last_pw[8])/pf:0),n(pf?(pw[9]-last_pw[9])/pf:0),n(gp[9]-last_gp[9]),n(gp[10]-last_gp[10]));
-            for(int k=0;k<12;++k)last_gp[k]=gp[k];
+                n(pf?(pw[8]-last_pw[8])/pf:0),n(pf?(pw[9]-last_pw[9])/pf:0),n(gp[9]-last_gp[9]),n(gp[10]-last_gp[10]),n(gp[11]-last_gp[11]),n(gp[12]-last_gp[12]),n(gp[13]-last_gp[13]),n(gp[14]-last_gp[14]));
+            for(int k=0;k<15;++k)last_gp[k]=gp[k];
         }
 #endif
         for(int k=0;k<10;++k)last_pw[k]=pw[k];
@@ -958,7 +962,7 @@ int main() {
                 /* 72: - (unused by the Saturn pad) or a touch, on either screen,
                    opens the pause; L3 + R3 too */
                 const uint32_t sticks=B_L3|B_R3;
-                const bool tap=input.touch && !gui_touch_prev;
+                const bool tap=gui_settings.touch && input.touch && !gui_touch_prev; /* 0.3.0: Touch screen setting */
                 if((trig&B_MINUS) || ((held&sticks)==sticks && (trig&sticks)) || tap) {
                     gui_paused=true;mgx_sound_pause(1);
                     menu.app().enter_pause(gui_action.name);
@@ -980,6 +984,7 @@ int main() {
                 switch(a.type) {
                 case ActionType::Boot:
                     gui_action=a;gui_boot=true;gui_paused=false;
+                    mercury::video_set_fps_overlay(gui_settings.show_fps);
                     menu.cancel_downloads(); /* 72: no cover downloads during a game */
                     WHBLogPrintf("MENU boot game=%s region=%u",a.disc.c_str(),a.region);
                     break;
@@ -991,6 +996,21 @@ int main() {
 #endif
                     exit_requested=true;SYSLaunchMenu();
                     break;
+                case ActionType::InstallUpdate: {
+                    /* 0.3.0: replace the .wuhb and start it again (Aroma loader) */
+                    std::string why;
+                    if(menu.install_update(why)) {
+                        bios.stop();log_stop(bios);
+#ifdef MERCURYGX2_PRESENT_ASYNC
+                        mercury::video_set_present_async(false);
+#endif
+                        exit_requested=true;menu.relaunch();
+                    } else {
+                        WHBLogPrintf("UPDATE install failed: %s",why.c_str());
+                        menu.app().show_error(menu.app().texts().s_update,why);
+                    }
+                    break;
+                }
                 case ActionType::Resume:
                     gui_paused=false;mgx_sound_pause(0);
                     WHBLogPrintf("MENU resume");

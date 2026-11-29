@@ -19,6 +19,11 @@ struct Text {
     const char *bios_missing, *bios_missing_hint, *about_text, *credits, *count_fmt, *product, *region, *ram;
     const char *ram_auto, *with_subfolders;
     const char *s_covers, *s_covers_d, *covers_get, *covers_running, *covers_done, *covers_all, *covers_fail, *covers_wait;
+    // 0.3.0
+    const char *s_names, *s_names_d, *s_update, *s_update_d;
+    const char *upd_check, *upd_checking, *upd_latest, *upd_available, *upd_downloading, *upd_ready, *upd_fail, *upd_installing;
+    const char *upd_notice;
+    const char *s_fps, *s_fps_d, *s_touch, *s_touch_d;
 };
 
 inline const Text &text(Lang l) {
@@ -32,7 +37,7 @@ inline const Text &text(Lang l) {
         "1 jogo nesta pasta", "%u jogos nesta pasta",
         "A: abrir   Y: usar esta pasta   B: pasta acima", "Cartão SD",
         "Tela do jogo", "Onde a imagem e o som do jogo aparecem. A outra tela fica apagada.", "TV", "GamePad",
-        "Região da BIOS", "Automática usa a região do disco. A BIOS fica em mercurygx2/bios.",
+        "Região da BIOS", "Automática usa a região do jogo (nome do arquivo e disco) entre as BIOS que estão em mercurygx2/bios.",
         "Automática (pelo disco)", "Japão", "América do Norte", "Europa",
         "Frameskip", "Pula a imagem de alguns quadros quando o jogo não consegue manter a velocidade.",
         "Desligado", "Ligado", "Até 1 quadro", "Até 2 quadros",
@@ -44,12 +49,19 @@ inline const Text &text(Lang l) {
         "BIOS não encontrada", "Coloque %s em mercurygx2/bios no cartão SD.",
         "MercuryGX2 é software livre (GPL-2.0). Não inclui BIOS nem jogos: use os seus próprios.",
         "Baseado no Yabause e no Seta GX. Interface inspirada no WiiUStation (cassiojsl). "
-        "Usa wut, devkitPro, stb_truetype e stb_image.",
+        "Usa wut, devkitPro, Mbed TLS, stb_truetype e stb_image.",
         "%u de %u", "Código", "Região", "Cartucho de RAM", "automático", "procura também nas subpastas",
         "Capas dos jogos",
         "A baixa da internet as capas que faltam (projeto libretro-thumbnails), pelo nome do arquivo .cue. Precisa de conexão.",
         "Baixar agora", "Baixando %d de %d…", "%d baixadas, %d sem capa", "Todos os jogos têm capa", "Falhou: %s",
-        "Conectando…"};
+        "Conectando…",
+        "Nomes limpos", "Mostra os nomes sem o que está entre parênteses: Sega Rally (USA) vira Sega Rally.",
+        "Atualizações", "A procura uma versão nova no GitHub (Rrhapsod/mercurygx2), baixa e instala. O app reinicia sozinho.",
+        "Procurar agora", "Procurando…", "%s é a versão mais nova", "Nova versão %s: A para baixar", "Baixando %s… %d%%",
+        "%s baixada: A para instalar e reiniciar", "Falhou: %s", "Instalando…",
+        "Nova versão %s disponível em Configurações",
+        "Contador de FPS", "Mostra os quadros por segundo no canto da imagem do jogo.",
+        "Tela de toque", "Desligada, tocar na tela do GamePad não faz nada (nem abre a pausa no jogo)."};
     static const Text en{
         "Sega Saturn emulator for Wii U", "Games", "Settings", "Play", "View", "Exit", "Back",
         "Change", "Open", "Use this folder", "Parent folder",
@@ -60,7 +72,7 @@ inline const Text &text(Lang l) {
         "1 game in this folder", "%u games in this folder",
         "A: open   Y: use this folder   B: parent folder", "SD card",
         "Game screen", "Where the game picture and sound go. The other screen stays dark.", "TV", "GamePad",
-        "BIOS region", "Automatic uses the disc's region. The BIOS files go in mercurygx2/bios.",
+        "BIOS region", "Automatic uses the game's region (file name and disc) among the BIOS files in mercurygx2/bios.",
         "Automatic (from the disc)", "Japan", "North America", "Europe",
         "Frameskip", "Skips the picture of some frames when the game cannot keep full speed.",
         "Off", "On", "Up to 1 frame", "Up to 2 frames",
@@ -72,12 +84,19 @@ inline const Text &text(Lang l) {
         "BIOS not found", "Put %s in mercurygx2/bios on the SD card.",
         "MercuryGX2 is free software (GPL-2.0). It includes no BIOS and no games: use your own.",
         "Based on Yabause and Seta GX. Interface inspired by WiiUStation (cassiojsl). "
-        "Uses wut, devkitPro, stb_truetype and stb_image.",
+        "Uses wut, devkitPro, Mbed TLS, stb_truetype and stb_image.",
         "%u of %u", "Product", "Region", "RAM cartridge", "automatic", "subfolders included",
         "Game covers",
         "A downloads the missing covers from the internet (libretro-thumbnails project), by the .cue file name. Needs a connection.",
         "Download now", "Downloading %d of %d…", "%d downloaded, %d without cover", "Every game has a cover", "Failed: %s",
-        "Connecting…"};
+        "Connecting…",
+        "Clean names", "Shows the names without what is in parentheses: Sega Rally (USA) becomes Sega Rally.",
+        "Updates", "A looks for a new version on GitHub (Rrhapsod/mercurygx2), downloads and installs it. The app restarts by itself.",
+        "Check now", "Checking…", "%s is the newest version", "New version %s: A to download", "Downloading %s… %d%%",
+        "%s downloaded: A to install and restart", "Failed: %s", "Installing…",
+        "New version %s available in Settings",
+        "FPS counter", "Shows the frames per second in a corner of the game picture.",
+        "Touch screen", "When off, touching the GamePad screen does nothing (it does not open the pause in a game)."};
     return l == Lang::Pt ? pt : en;
 }
 

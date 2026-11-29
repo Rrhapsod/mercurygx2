@@ -13,6 +13,13 @@ typedef struct MgxSoundStats {
     uint64_t stretch_segments;     // segments produced by the time stretch
     uint64_t dropped;              // samples dropped (stretch FIFO full)
     unsigned min_ratio_x1000;      // lowest tempo used, x1000 (1000 = real time)
+    /* 79 (SOUND_DIRECT): at full speed the samples go straight to AX and the
+       AX resampling rate follows the buffer level (+-0.5%); the time stretch
+       only runs while the emulation is slower than real time. */
+    unsigned direct;               // 1 while in direct mode
+    uint64_t direct_samples;       // samples handed over in direct mode
+    uint64_t direct_entries, direct_exits;
+    int src_ppm;                   // current AX rate correction, parts per million
 } MgxSoundStats;
 void mgx_sound_stats(MgxSoundStats *out);
 void mgx_sound_configure(int stretch);

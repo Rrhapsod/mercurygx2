@@ -292,7 +292,18 @@ bool gpu_presenter_prepare(const uint8_t *rgba,unsigned width,unsigned height,co
 #ifdef MERCURYGX2_RENDERER26
 void gpu_presenter_complete() {copy_pending=false;mgx_comp_present_account(5,0);}
 #endif
+/* 79: physical 74 measured ~2.3-2.5 ms of GPU per frame for the TV pass
+ * (1080p): a clear of the whole colour, depth and stencil buffers every
+ * frame, then the 4:3 picture over most of it. The picture covers the same
+ * rectangle every frame and nothing else draws into the buffer while a game
+ * runs, so the black around it stays: clear only when the rectangle changed
+ * or the menu or a blank frame drew there. */
+namespace {bool bars_ok[2]={false,false};unsigned bars_rect[2][4]{};}
+void gpu_presenter_bars_dirty() {bars_ok[0]=bars_ok[1]=false;}
+namespace {unsigned fps_chars=0;}
+void gpu_presenter_set_fps_chars(unsigned chars) {fps_chars=chars;}
 void gpu_presenter_draw_ui(unsigned width,unsigned height) {
+    bars_ok[0]=bars_ok[1]=false;
     if(!ready || !ui_texture.surface.image || width<32 || height<32)return;
     WHBGfxClearColor(0,0,0,1);
     GX2SetShaderMode(GX2_SHADER_MODE_UNIFORM_REGISTER);
@@ -313,9 +324,9 @@ void gpu_presenter_draw_ui(unsigned width,unsigned height) {
     if(h>height) {h=height;w=h*16/9;}
     draw_texture(ui_texture,(width-w)/2,(height-h)/2,w,h);
 }
-void gpu_presenter_draw(unsigned width,unsigned height) {
+void gpu_presenter_draw(unsigned width,unsigned height,unsigned screen) {
     if(!ready || (!borrowed_frame && !frame.surface.image) || width<32 || height<=32)return;
-    WHBGfxClearColor(0,0,0,1);
+    screen=screen?1:0;
     GX2SetShaderMode(GX2_SHADER_MODE_UNIFORM_REGISTER);
     GX2SetFetchShader(&shaders.fetchShader);
     GX2SetVertexShader(shaders.vertexShader);GX2SetPixelShader(shaders.pixelShader);
@@ -339,6 +350,12 @@ void gpu_presenter_draw(unsigned width,unsigned height) {
 #endif
     unsigned w=width,h=width*3/4;
     if(h>height-footer_h) {h=height-footer_h;w=h*4/3;}
+    {   const unsigned rect[4]={(width-w)/2,(height-footer_h-h)/2,w,h};
+        if(footer_h || !bars_ok[screen] || std::memcmp(rect,bars_rect[screen],sizeof(rect))) {
+            WHBGfxClearColor(0,0,0,1);
+            std::memcpy(bars_rect[screen],rect,sizeof(rect));bars_ok[screen]=true;
+        }
+    }
 #ifdef MERCURYGX2_VDP2_GPU
     if(vg_frame) GX2SetAttribBuffer(0,sizeof(quad),8*sizeof(float),vg_vertices);
 #endif
@@ -347,6 +364,14 @@ void gpu_presenter_draw(unsigned width,unsigned height) {
     GX2SetAttribBuffer(0,sizeof(quad),8*sizeof(float),vertices);
 #endif
     if(footer_h)draw_texture(footer,12,height-22,width-24<gpu_footer_width?width-24:gpu_footer_width,gpu_footer_height);
+    if(fps_chars && !footer_h) {
+        /* the footer texture holds the text from x 0 (8 pixels per character,
+           10 rows): scale it up and keep only the text with the scissor */
+        const unsigned sc=height>=700?3:2,x0=(width-w)/2+8*sc,y0=(height-h)/2+6*sc;
+        GX2SetScissor(x0,y0,(fps_chars*8+2)*sc,12*sc);
+        draw_texture(footer,x0,y0,gpu_footer_width*sc,gpu_footer_height*sc);
+        GX2SetScissor(0,0,width,height);
+    }
 }
 #ifdef MERCURYGX2_AUTOTEST
 bool gpu_presenter_ui_capture(const char *path) {

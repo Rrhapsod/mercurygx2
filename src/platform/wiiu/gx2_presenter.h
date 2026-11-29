@@ -10,7 +10,13 @@ bool gpu_presenter_prepare(const uint8_t *rgba,unsigned width,unsigned height,co
 void gpu_presenter_complete(); // Only after WHBGfxFinishRender has joined.
 #endif
 // Called inside the corresponding WHBGfxBeginRenderTV/DRC and FinishRender pair.
-void gpu_presenter_draw(unsigned width,unsigned height);
+// screen: 0 TV, 1 GamePad (79: the buffer is cleared only when the area around
+// the picture may not be black any more).
+void gpu_presenter_draw(unsigned width,unsigned height,unsigned screen=0);
+// 79: something else drew into the TV/GamePad buffers (menu, blank screen).
+void gpu_presenter_bars_dirty();
+// 0.3.0: characters of the FPS text in the footer texture, drawn over the picture's corner (0: none).
+void gpu_presenter_set_fps_chars(unsigned chars);
 #ifdef MERCURYGX2_AUTOTEST
 // Test builds only: waits for the GPU and writes the displayed Saturn image
 // (the texture the TV/DRC quads sample) as binary PPM. Main thread, after a draw.

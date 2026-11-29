@@ -37,6 +37,10 @@ public:
     void fill(Rect r, Color c);
     void fill_round(Rect r, int radius, Color c);
     void stroke_round(Rect r, int radius, int thickness, Color c);
+    // 0.3.0 pixel-art style: rectangle with stepped corners (two steps of
+    // unit pixels), filled or outlined with a border one unit thick.
+    void fill_pixel(Rect r, int unit, Color c);
+    void stroke_pixel(Rect r, int unit, Color c);
     // Soft drop shadow under a rounded rectangle.
     void shadow(Rect r, int radius, int spread, unsigned alpha);
     // Ellipse ring (center, radii, thickness), antialiased.

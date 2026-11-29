@@ -21,6 +21,11 @@
 #define VG_FB_WORDS 65536
 #define VG_MASK_BYTES (704 * 512)
 #define VG_COMPOSE 6
+/* 76: words of a layer header / line row the per-pixel work can read (the
+   highest H_* is 85, the highest line field L_P2 + R_* is 90); layer reuse
+   compares these */
+#define VG_HDR_USED 96
+#define VG_LINE_USED 96
 
 /* layer kinds */
 #define VG_KIND_NONE 0
@@ -118,6 +123,10 @@
 #define L_COFS 13       /* color offset on, r, g, b */
 #define L_SPRIMODE 17
 #define L_PLANETBL 18   /* 16 words */
+/* 76: sprite rows reuse the plane table words: priority and color
+   calculation ratio of each sprite register on this line */
+#define L_SP_PRIO 18    /* 8 words */
+#define L_SP_CCT 26     /* 8 words */
 #define L_RPCLIP 34     /* rotation parameter window clips, 8 words */
 #define L_P 48          /* rotation parameter used for this line */
 #define L_P2 72         /* second rotation parameter */

@@ -19,7 +19,7 @@ Vdp2GpuStats vdp2_gpu_stats();
 /* 70: cumulative GPU time per pass in microseconds: [0] measured frames,
  * [1] mask, [2..7] layers 0..5, [8] compositor; [9]/[10] layer clears done /
  * skipped. */
-void vdp2_gpu_pass_stats(uint64_t out[12]);
+void vdp2_gpu_pass_stats(uint64_t out[15]); // 79: [11..13] layers drawn plain / nofx / generic; 76: [14] layers kept
 #ifdef MERCURYGX2_VG_CHECK
 const GX2Texture *vdp2_gpu_check(const GX2Texture *ref, unsigned width, unsigned height);
 #endif

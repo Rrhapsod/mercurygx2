@@ -59,10 +59,11 @@ static int dump_packet;
 static unsigned long long dump_frame;
 #endif
 
+unsigned long long mgx_vg_model_kept; /* 76: layers kept (not redrawn) */
 static void report(void)
 {
-   VG_LOG("VG MODEL frames=%llu exact=%llu differing=%llu layer_checked=%llu layer_differing=%llu\n",
-           frames, exact, differing, layer_frames, layer_diffs);
+   VG_LOG("VG MODEL frames=%llu exact=%llu differing=%llu layer_checked=%llu layer_differing=%llu layers_kept=%llu\n",
+           frames, exact, differing, layer_frames, layer_diffs, mgx_vg_model_kept);
 }
 
 #ifndef VG_MODEL_EMBED
@@ -82,9 +83,18 @@ MgxVgPacket *mgx_vg_packet_begin(void)
    return p;
 }
 
-static void draw_layers(void)
+/* 76: the image each model layer buffer holds (MgxVgPacket::layer_base), as
+ * the GX2 backend keeps them; MGX_VG_NOKEEP=1 redraws every layer. */
+static unsigned model_base[6];
+static void draw_layers(const MgxVgPacket *pk)
 {
    int L, oy, x;
+   static int nokeep = -1;
+#ifdef VG_MODEL_EMBED
+   nokeep = 0;
+#else
+   if (nokeep < 0) nokeep = getenv("MGX_VG_NOKEEP") != NULL;
+#endif
    vg_hb = VG_HDR(5);
    if (HDI(H_SP_SWE) != 0) {
       memset(m_mask, 0, sizeof(m_mask));
@@ -101,6 +111,11 @@ static void draw_layers(void)
       int kind;
       vg_hb = VG_HDR(L);
       kind = HDI(H_KIND);
+      if (pk->described == 1 && !nokeep && kind != VG_KIND_SPRITE && pk->layer_base[L] && pk->layer_base[L] == model_base[L]) {
+         ++mgx_vg_model_kept;
+         continue;
+      }
+      model_base[L] = pk->described == 1 && kind != VG_KIND_NONE && kind != VG_KIND_SPRITE ? pk->layer_base[L] : 0;
       memset(lpix[L], 0, sizeof(lpix[L]));
       memset(lattr[L], 0, sizeof(lattr[L]));
       if (kind == VG_KIND_NONE) continue;
@@ -222,7 +237,7 @@ static int compose_image(int *width, int *height, int *first, int *inc)
 int mgx_vg_model_image(const MgxVgPacket *pk, const uint32_t **image, int *width, int *height, int *first, int *inc)
 {
    m_vram = pk->vram; m_cram = pk->cram; m_desc = pk->desc; m_fb = pk->fb;
-   if (pk->described == 1) draw_layers();
+   if (pk->described == 1) draw_layers(pk);
    *image = out;
    return compose_image(width, height, first, inc);
 }
@@ -265,7 +280,7 @@ void mgx_vg_packet_submit(MgxVgPacket *pk, const void *cpu_image)
 #else
    if (layers_env < 0) layers_env = getenv("MGX_VG_LAYERS") != NULL;
 #endif
-   if (pk->described) draw_layers();
+   if (pk->described) draw_layers(pk);
    ++frames;
    vg_hb = hb;
    if (HDI(H_C_VALID) == 0) return;
@@ -314,7 +329,9 @@ void mgx_vg_packet_submit(MgxVgPacket *pk, const void *cpu_image)
       const char *dump = getenv("MGX_VG_DUMP");
       char key[32], list[256];
       if (dump) {
+         char *c;
          snprintf(list, sizeof(list), ",%s,", dump);
+         for (c = list; *c; ++c) if (*c == ':') *c = ','; /* ':' too (runner case lists use ',') */
          snprintf(key, sizeof(key), ",%llu,", frames);
       }
       if (dump && strstr(list, key)) {

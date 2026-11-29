@@ -15,6 +15,22 @@
 volatile unsigned mgx_watch_wait; /* what the owner waits for (watchdog): 1 sound, 2 async video */
 static MgxSoundWorkerJob job_fn;
 static volatile uint32_t posted, done, sleeping, stop_req;
+#ifdef MERCURYGX2_SOUND_STEAL
+/* 79: index of the last job taken by either side. Physical 74: the VDP2
+ * describe job (VG_CORE0) preempts the worker on its core for several
+ * milliseconds per frame and the owner, which syncs with sound every
+ * scanline, waited for it (Marvel ~6 ms per frame). Now a job is taken by a
+ * compare-and-swap of `claimed` from n-1 to n: the worker before running it,
+ * or the owner when it finds the job not started at its sync point, which
+ * then runs it itself. There is never more than one job outstanding (the
+ * owner syncs before each post), so the same jobs run in the same order on
+ * the same state whichever thread runs them: results are unchanged. */
+static volatile uint32_t claimed;
+static int claim(uint32_t n) {
+   uint32_t expected = n - 1;
+   return __atomic_compare_exchange_n(&claimed, &expected, n, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+#endif
 static int running;
 static MgxSoundWorkerStats stats;
 
@@ -110,6 +126,17 @@ static void *entry(void *unused)
 #endif
    while(wait_post(seen)) {
       seen = LOAD_ACQ(&posted);
+#ifdef MERCURYGX2_SOUND_STEAL
+#ifndef __WIIU__
+      {  /* test only (POSIX hosts): MGX_SOUND_JITTER=1 delays the worker at
+            random so the owner takes many jobs; results must not change */
+         static int jitter = -1;static unsigned seed = 12345;
+         if(jitter < 0) {const char *e = getenv("MGX_SOUND_JITTER");jitter = e && atoi(e);}
+         if(jitter) {seed = seed * 1103515245u + 12345u;if((seed >> 16) & 1) {struct timespec t = {0, (long)((seed >> 8) % 50000)};nanosleep(&t, NULL);}}
+      }
+#endif
+      if(!claim(seen)) continue; /* the owner took it (or the next one is not posted yet) */
+#endif
 #ifdef __WIIU__
       if(load) {
          const OSTime t0 = OSGetSystemTime();
@@ -131,6 +158,9 @@ int mgx_sound_worker_start(MgxSoundWorkerJob job) {
    if(running) return 1;
    job_fn = job;
    posted = done = sleeping = stop_req = 0;
+#ifdef MERCURYGX2_SOUND_STEAL
+   claimed = 0;
+#endif
    memset(&stats, 0, sizeof(stats));
 #ifdef __WIIU__
    OSInitSemaphore(&wake, 0);
@@ -167,6 +197,14 @@ void mgx_sound_worker_debug(uint32_t out[4]) {out[0]=posted;out[1]=done;out[2]=s
 void mgx_sound_worker_wait(void) {
    const uint32_t want = posted;
    if(LOAD_ACQ(&done) == want) return;
+#ifdef MERCURYGX2_SOUND_STEAL
+   if(claim(want)) { /* not started: run it here */
+      ++stats.stolen;
+      job_fn();
+      STORE_REL(&done, want);
+      return;
+   }
+#endif
    ++stats.waits;
    mgx_watch_wait = 1; /* watchdog: waiting for the sound worker */
    {  const uint64_t t0 = now_us();

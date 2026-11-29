@@ -94,6 +94,24 @@ void main() {
 }
 """
 
+# 79: the compositor draws only the rows of the current field. u_size.w =
+# first row + 1024 * row step (step 2 in double-density interlace): a_pos.y is
+# the n-th drawn row, at first + n * step. Before, every row was drawn and the
+# other field's rows discarded in the pixel shader, which on the GPU still
+# costs the whole shader for them (half of the compositor's time in interlace).
+COMPOSE_VS = r"""#version 330
+layout(location = 0) in vec4 a_pos;
+uniform vec4 u_size;
+out vec2 v_pix;
+void main() {
+   int code = int(u_size.w);
+   int inc = code >> 10;
+   float row = a_pos.y * float(inc < 1 ? 1 : inc) + float(code & 1023);
+   v_pix = vec2(a_pos.x * u_size.z, row + a_pos.z);
+   gl_Position = vec4(v_pix.x / u_size.x * 2.0 - 1.0, 1.0 - v_pix.y / u_size.y * 2.0, 0.0, 1.0);
+}
+"""
+
 def line_ps(vecs, call):
     return r"""
 flat in uvec4 v_ln[%d];
@@ -207,7 +225,10 @@ void main() {
 }
 """
 
-LINE_VECS = {'layer': 9, 'rot': 23, 'sprite': 5}
+# Line words passed to each pass as flat varyings (4 per vec4): the highest
+# word its pixel code reads must be below 4 * vecs (LN clamps to the last
+# vector). 76: sprites read L_SP_PRIO / L_SP_CCT (words 18-33) -> 9.
+LINE_VECS = {'layer': 9, 'rot': 23, 'sprite': 9}
 CALLS = {'layer': 'scroll_pixel', 'rot': 'rot_pixel', 'sprite': 'sprite_pixel'}
 
 COMPOSE_PS_HEAD = r"""
@@ -344,6 +365,25 @@ void main() {
 }
 """
 
+# 79: "plain" variants of the scroll and rotation passes: the header fields
+# of effects the layer does not use are compile-time constants (window off,
+# no colour-calculation window or special colour calculation, no line screen,
+# no shadow, no colour offset, no mosaic, ...). The backend uses them when the
+# header holds exactly these values (vdp2_gpu.cpp, plain_header). PC GPU
+# (gl_check): scroll layers -11% to -17%. Keep this table and the backend's in
+# the same order.
+PLAIN_FIELDS = [('H_WCTL', 0), ('H_CCWCTL', 0), ('H_SPECIALCODE', 0), ('H_SCMODE', 0), ('H_SCFUNC', 0),
+                ('H_LINESCREEN', 0), ('H_SHADOW_EN', 0), ('H_COLOROFFSET', 0), ('H_MOSX', 1), ('H_BADCYCLE', 0), ('H_VRSIZE', 0)]
+# "nofx": the same without the two window fields (layers drawn through
+# windows, as Cotton Boomerang's character select): -8% to -12% there.
+NOFX_FIELDS = [f for f in PLAIN_FIELDS if f[0] not in ('H_WCTL', 'H_CCWCTL')]
+def plain(ps, fields=PLAIN_FIELDS):
+    expr = 'u_hdr[(k) >> 2][(k) & 3]'
+    for k, v in fields: expr = f'((k) == {k} ? {v}u : {expr})'
+    out = ps.replace('#define HD(k) u_hdr[(k) >> 2][(k) & 3]', '#define HD(k) ' + expr)
+    assert out != ps
+    return out
+
 def strip_guard(text):
     return '\n'.join(l for l in text.splitlines() if not l.startswith(('#ifndef VDP2GPU_LAYOUT_H', '#define VDP2GPU_LAYOUT_H', '#endif')) or l.startswith('#endif /*')) + '\n'
 
@@ -356,7 +396,10 @@ for suffix, swap in (('', False), ('_swap', True)):
     for name, vecs in LINE_VECS.items():
         head, main = line_ps(vecs, CALLS[name])
         pairs[name + suffix] = (line_vs(vecs, swap), pre + lay + head + pixel + main)
-    pairs['compose' + suffix] = (QUAD_VS, pre + lay + COMPOSE_PS_HEAD + pixel + COMPOSE_PS_MAIN)
+        if name in ('layer', 'rot'):
+            pairs[name + '_plain' + suffix] = (line_vs(vecs, swap), plain(pre + lay + head + pixel + main))
+            pairs[name + '_nofx' + suffix] = (line_vs(vecs, swap), plain(pre + lay + head + pixel + main, NOFX_FIELDS))
+    pairs['compose' + suffix] = (COMPOSE_VS, pre + lay + COMPOSE_PS_HEAD + pixel + COMPOSE_PS_MAIN)
     pairs['mask' + suffix] = (pre + lay + MASK_VS_HEAD + pixel + MASK_VS_MAIN, MASK_PS)
     pairs['selftest' + suffix] = (pre + SELFTEST_VS, pre + SELFTEST_PS)
 pairs['diff'] = (QUAD_VS, DIFF_PS)

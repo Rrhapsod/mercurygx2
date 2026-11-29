@@ -56,27 +56,47 @@ bool load_image(const std::string &path, Image &out) {
     return !out.empty();
 }
 
-Image cover_resize(const Image &src, int w, int h) {
+Image fit_resize(const Image &src, int max_w, int max_h) {
     Image out;
-    if(src.empty() || w <= 0 || h <= 0) return out;
+    if(src.empty() || max_w <= 0 || max_h <= 0) return out;
+    const double s=std::min(double(max_w) / src.w, double(max_h) / src.h);
+    const int w=std::max(1, int(src.w * s + 0.5)), h=std::max(1, int(src.h * s + 0.5));
     out.w=w;out.h=h;out.rgba.resize(size_t(w) * h * 4);
-    /* scale so the image covers w x h, then crop the center */
-    const float s=std::max(float(w) / src.w, float(h) / src.h);
-    const float ox=(src.w * s - w) / 2, oy=(src.h * s - h) / 2;
-    for(int y=0;y < h;++y)
+    const double fx=double(src.w) / w, fy=double(src.h) / h;
+    for(int y=0;y < h;++y) {
+        const double y0=y * fy, y1=y0 + fy;
         for(int x=0;x < w;++x) {
-            const float sx=(x + ox + 0.5f) / s - 0.5f, sy=(y + oy + 0.5f) / s - 0.5f;
-            const int x0=std::clamp(int(std::floor(sx)), 0, src.w - 1), y0=std::clamp(int(std::floor(sy)), 0, src.h - 1);
-            const int x1=std::min(x0 + 1, src.w - 1), y1=std::min(y0 + 1, src.h - 1);
-            const float fx=std::clamp(sx - x0, 0.f, 1.f), fy=std::clamp(sy - y0, 0.f, 1.f);
-            const uint8_t *p00=&src.rgba[(size_t(y0) * src.w + x0) * 4], *p10=&src.rgba[(size_t(y0) * src.w + x1) * 4];
-            const uint8_t *p01=&src.rgba[(size_t(y1) * src.w + x0) * 4], *p11=&src.rgba[(size_t(y1) * src.w + x1) * 4];
-            uint8_t *d=&out.rgba[(size_t(y) * w + x) * 4];
-            for(int k=0;k < 4;++k) {
-                const float top=p00[k] + (p10[k] - p00[k]) * fx, bot=p01[k] + (p11[k] - p01[k]) * fx;
-                d[k]=uint8_t(top + (bot - top) * fy + 0.5f);
+            const double x0=x * fx, x1=x0 + fx;
+            double acc[4]={0, 0, 0, 0}, total=0;
+            if(fx <= 1 && fy <= 1) {
+                /* enlarging: bilinear */
+                const double sx=(x + 0.5) * fx - 0.5, sy=(y + 0.5) * fy - 0.5;
+                const int ix=std::clamp(int(std::floor(sx)), 0, src.w - 1), iy=std::clamp(int(std::floor(sy)), 0, src.h - 1);
+                const int jx=std::min(ix + 1, src.w - 1), jy=std::min(iy + 1, src.h - 1);
+                const double ax=std::clamp(sx - ix, 0.0, 1.0), ay=std::clamp(sy - iy, 0.0, 1.0);
+                const int xs[4]={ix, jx, ix, jx}, ys[4]={iy, iy, jy, jy};
+                const double ws[4]={(1 - ax) * (1 - ay), ax * (1 - ay), (1 - ax) * ay, ax * ay};
+                for(int k=0;k < 4;++k) {
+                    const uint8_t *p=&src.rgba[(size_t(ys[k]) * src.w + xs[k]) * 4];
+                    for(int ch=0;ch < 4;++ch) acc[ch]+=p[ch] * ws[k];
+                }
+                total=1;
+            } else {
+                /* shrinking: average the source area under the pixel */
+                for(int sy=int(y0);sy < std::min(src.h, int(std::ceil(y1)));++sy) {
+                    const double wy=std::min(y1, sy + 1.0) - std::max(y0, double(sy));
+                    for(int sx=int(x0);sx < std::min(src.w, int(std::ceil(x1)));++sx) {
+                        const double wgt=wy * (std::min(x1, sx + 1.0) - std::max(x0, double(sx)));
+                        const uint8_t *p=&src.rgba[(size_t(sy) * src.w + sx) * 4];
+                        for(int ch=0;ch < 4;++ch) acc[ch]+=p[ch] * wgt;
+                        total+=wgt;
+                    }
+                }
             }
+            uint8_t *d=&out.rgba[(size_t(y) * w + x) * 4];
+            for(int ch=0;ch < 4;++ch) d[ch]=uint8_t(std::clamp(acc[ch] / (total > 0 ? total : 1) + 0.5, 0.0, 255.0));
         }
+    }
     return out;
 }
 

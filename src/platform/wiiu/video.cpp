@@ -19,6 +19,7 @@
 #endif
 #include <cctype>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <malloc.h>
 #include <coreinit/cache.h>
@@ -186,6 +187,9 @@ void video_draw(const char* const* lines, size_t count) {
     WHBGfxBeginRender();
     pixels(tv, lines, count);
     pixels(drc, lines, count);
+#ifdef MERCURYGX2_GPU_PRESENT
+    gpu_presenter_bars_dirty(); /* the text screen covers the whole buffers */
+#endif
     WHBGfxBeginRenderTV();
     GX2CopySurface(&tv, 0, 0, &WHBGfxGetTVColourBuffer()->surface, 0, 0);
     WHBGfxFinishRenderTV();
@@ -254,7 +258,24 @@ void video_present_waits(uint64_t out[10]) {
  * in physical 72. The menu draws on both screens, so after it the black
  * presentations start again. */
 void video_set_game_screen(unsigned screen) {game_screen=screen?1u:0u;unused_blank=3;}
+namespace {bool fps_overlay=false;}
+void video_set_fps_overlay(bool on) {fps_overlay=on;}
 void video_draw_frame(const uint8_t *rgba,unsigned width,unsigned height,const char *status) {
+#ifdef MERCURYGX2_GUI
+    /* 0.3.0: presented frames per second, over the last half second */
+    char fps_text[16];
+    if(fps_overlay) {
+        static OSTime since=0;static unsigned count=0,shown=0;
+        const OSTime now=OSGetSystemTime();
+        if(!since)since=now;
+        ++count;
+        const uint64_t us=OSTicksToMicroseconds(now-since);
+        if(us>=500000) {shown=unsigned((count*1000000ull+us/2)/us);count=0;since=now;}
+        std::snprintf(fps_text,sizeof(fps_text),"%u FPS",shown);
+        status=fps_text;
+        gpu_presenter_set_fps_chars(unsigned(std::strlen(fps_text)));
+    } else gpu_presenter_set_fps_chars(0);
+#endif
     MGX_PROFILE_BEGIN(MGX_PERF_GFX_BEGIN);
 #ifdef MERCURYGX2_CORE_LOAD
     {   const OSTime t0=OSGetSystemTime();
@@ -302,8 +323,8 @@ void video_draw_frame(const uint8_t *rgba,unsigned width,unsigned height,const c
     if(blank)--unused_blank;
     if(game_screen==0 || blank) {
         WHBGfxBeginRenderTV();
-        if(game_screen==0)gpu_presenter_draw(WHBGfxGetTVColourBuffer()->surface.width,WHBGfxGetTVColourBuffer()->surface.height);
-        else WHBGfxClearColor(0.0f,0.0f,0.0f,1.0f);
+        if(game_screen==0)gpu_presenter_draw(WHBGfxGetTVColourBuffer()->surface.width,WHBGfxGetTVColourBuffer()->surface.height,0);
+        else {WHBGfxClearColor(0.0f,0.0f,0.0f,1.0f);gpu_presenter_bars_dirty();}
         WHBGfxFinishRenderTV();
     }
 #ifdef MERCURYGX2_CORE_LOAD
@@ -311,8 +332,8 @@ void video_draw_frame(const uint8_t *rgba,unsigned width,unsigned height,const c
 #endif
     if(game_screen==1 || blank) {
         WHBGfxBeginRenderDRC();
-        if(game_screen==1)gpu_presenter_draw(WHBGfxGetDRCColourBuffer()->surface.width,WHBGfxGetDRCColourBuffer()->surface.height);
-        else WHBGfxClearColor(0.0f,0.0f,0.0f,1.0f);
+        if(game_screen==1)gpu_presenter_draw(WHBGfxGetDRCColourBuffer()->surface.width,WHBGfxGetDRCColourBuffer()->surface.height,1);
+        else {WHBGfxClearColor(0.0f,0.0f,0.0f,1.0f);gpu_presenter_bars_dirty();}
         WHBGfxFinishRenderDRC();
     }
 #ifdef MERCURYGX2_CORE_LOAD

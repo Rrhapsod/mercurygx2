@@ -56,6 +56,23 @@ enum { FIFO_TARGET=MGX_STRETCH_SEQ+MGX_STRETCH_SEEK+735 };
 static double rate_est=44100.0,fifo_avg=FIFO_TARGET,tempo_now=1.0;
 static OSTime window_start;static u32 window_frames,rate_windows;
 
+#ifdef MERCURYGX2_SOUND_DIRECT
+/* 79: physical 74 showed the stretch running all the time (50 segments per
+ * second at full speed): every 20 ms WSOLA joins segments up to 10 ms apart,
+ * which is audible on music even at tempo 1, and the tempo itself followed a
+ * 125 ms rate estimate that jumps with frame-time jitter. Direct mode: when
+ * the production rate has stayed at real time for 1 s, the samples are
+ * written to the ring unchanged and only the AX resampling ratio moves, by at
+ * most 0.5%, to keep the ring at DIRECT_TARGET (dynamic rate control). When
+ * the ring runs low (the emulation fell behind) the stretch takes over again. */
+enum { DIRECT_TARGET=2205, DIRECT_LOW=441, DIRECT_MAX=4096 };
+static int direct;
+static double rate_slow=44100.0;
+static OSTime good_since;
+static float src_applied=1.f,src_smooth=1.f;
+static u32 direct_since_adjust;
+static void set_src(float factor);
+#endif
 static s16 *ring[2];
 static AXVoice *voice[2];
 static u32 write_pos,zeroed_end; // zeroed_end: ring is silent from write_pos up to here
@@ -107,6 +124,14 @@ static void apply_volume(void) {
    ve.volume=muted?0:(uint16_t)(0x8000u*(volume>100?100:volume)/100u);
    for(c=0;c<2;++c) {AXVoiceBegin(voice[c]);AXSetVoiceVe(voice[c],&ve);AXVoiceEnd(voice[c]);}
 }
+#ifdef MERCURYGX2_SOUND_DIRECT
+static void set_src(float factor) {
+   unsigned c;
+   src_applied=factor;stats.src_ppm=(int)((factor-1.f)*1e6f);
+   if(!voice[0])return;
+   for(c=0;c<2;++c) {AXVoiceBegin(voice[c]);AXSetVoiceSrcRatio(voice[c],base_ratio*factor);AXVoiceEnd(voice[c]);}
+}
+#endif
 /* (Re)start both voices at sample 0 of a zeroed ring, in one AX frame. */
 static void start_voices(void) {
    unsigned c;
@@ -123,6 +148,10 @@ static void start_voices(void) {
    for(c=0;c<2;++c)AXVoiceEnd(voice[c]);
    write_pos=START;zeroed_end=(START+GUARD)&MASK;stopped=0;
    mgx_stretch_reset(&stretch);rate_est=44100.0;fifo_avg=FIFO_TARGET;tempo_now=1.0;window_start=0;window_frames=0;rate_windows=0;
+#ifdef MERCURYGX2_SOUND_DIRECT
+   if(direct)++stats.direct_exits;
+   direct=0;stats.direct=0;rate_slow=44100.0;good_since=0;direct_since_adjust=0;src_smooth=1.f;set_src(1.f);
+#endif
 }
 static void stop_voices(void) {
    unsigned c;
@@ -209,6 +238,9 @@ static void ring_write(const int16_t *stereo,u32 count) {
 static u32 SNDWiiUGetAudioSpace(void) {
    u32 buffered;
    if(!ready || stopped)return 0;
+#ifdef MERCURYGX2_SOUND_DIRECT
+   if(stretch_mode && direct) {buffered=ring_level();return buffered>=DIRECT_MAX?0:DIRECT_MAX-buffered;}
+#endif
    if(stretch_mode)return mgx_stretch_space(&stretch)<4096?mgx_stretch_space(&stretch):4096;
    buffered=ring_level();
    return buffered>=TARGET?0:TARGET-buffered;
@@ -221,6 +253,11 @@ static void update_tempo(u32 frames) {
       if(us>=SOUND_WINDOW_US) { // 125 ms windows, each averaged 50% in (tuned on the frame times of test52)
          const double rate=window_frames*1e6/(double)us;
          rate_est=rate_windows++?rate_est*0.5+rate*0.5:rate;window_start=now;window_frames=0;
+#ifdef MERCURYGX2_SOUND_DIRECT
+         rate_slow=rate_slow*0.8+rate*0.2; /* ~0.6 s */
+         if(rate_slow<44100.0*0.985 || rate<44100.0*0.9)good_since=0;
+         else if(!good_since)good_since=now;
+#endif
       } }
    fifo_avg=fifo_avg*0.9+0.1*(double)mgx_stretch_pending(&stretch);
    {  // Floor 0.35: the BIOS logo without frameskip ran at 32-39% (test52).
@@ -243,7 +280,31 @@ static void SNDWiiUUpdateAudio(u32 *left,u32 *right,u32 count) {
    if(!stretch_mode) {
       if(count>TARGET)count=TARGET;
       ring_level();ring_write(stereo_tmp,count);
-   } else {
+   }
+#ifdef MERCURYGX2_SOUND_DIRECT
+   else if(direct) {
+      u32 level=ring_level();
+      if(level<DIRECT_LOW) {
+         /* behind real time: back to the stretch, which refills from scratch */
+         direct=0;stats.direct=0;++stats.direct_exits;good_since=0;rate_slow=44100.0*0.9;
+         set_src(1.f);mgx_stretch_reset(&stretch);
+         mgx_stretch_push(&stretch,stereo_tmp,count);update_tempo(count);
+      } else {
+         if(count>DIRECT_MAX-level && level<DIRECT_MAX)count=DIRECT_MAX-level;
+         if(level<DIRECT_MAX)ring_write(stereo_tmp,count);
+         stats.direct_samples+=count;update_tempo(count);
+         direct_since_adjust+=count;
+         if(direct_since_adjust>=735) { /* about once per emulated frame */
+            float err=((float)ring_level()-(float)DIRECT_TARGET)/(float)DIRECT_TARGET;
+            if(err>1.f)err=1.f;else if(err<-1.f)err=-1.f;
+            src_smooth=src_smooth*0.9f+0.1f*(1.f+0.005f*err);
+            if(src_smooth-src_applied>0.0002f || src_applied-src_smooth>0.0002f)set_src(src_smooth);
+            direct_since_adjust=0;
+         }
+      }
+   }
+#endif
+   else {
       mgx_stretch_push(&stretch,stereo_tmp,count);
       update_tempo(count);
       while(ring_level()<TARGET) {
@@ -252,6 +313,18 @@ static void SNDWiiUUpdateAudio(u32 *left,u32 *right,u32 count) {
          ring_write(stereo_tmp,n);
       }
       stats.stretch_segments=stretch.segments;stats.dropped=stretch.dropped_frames;
+#ifdef MERCURYGX2_SOUND_DIRECT
+      /* real time for 1 s and the stretch near tempo 1: hand over its unread
+         input unchanged and continue direct */
+      if(good_since && OSTicksToMilliseconds(OSGetSystemTime()-good_since)>=1000 && tempo_now>0.97) {
+         const u32 pending=mgx_stretch_pending(&stretch),from=(u32)stretch.position;
+         u32 n=pending,level=ring_level();
+         if(n>DIRECT_MAX-level)n=level<DIRECT_MAX?DIRECT_MAX-level:0;
+         if(n)ring_write(stretch.in+from*2,n);
+         mgx_stretch_reset(&stretch);
+         direct=1;stats.direct=1;++stats.direct_entries;direct_since_adjust=0;src_smooth=1.f;
+      }
+#endif
    }
    extend_guard();
 }

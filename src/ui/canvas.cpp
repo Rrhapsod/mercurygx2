@@ -110,6 +110,25 @@ void Canvas::stroke_round(Rect r, int radius, int thickness, Color c) {
         }
 }
 
+void Canvas::fill_pixel(Rect r, int u, Color c) {
+    u=std::max(1, std::min(u, std::min(r.w, r.h) / 4));
+    fill(Rect{r.x + 2 * u, r.y, r.w - 4 * u, u}, c);
+    fill(Rect{r.x + u, r.y + u, r.w - 2 * u, u}, c);
+    fill(Rect{r.x, r.y + 2 * u, r.w, r.h - 4 * u}, c);
+    fill(Rect{r.x + u, r.y + r.h - 2 * u, r.w - 2 * u, u}, c);
+    fill(Rect{r.x + 2 * u, r.y + r.h - u, r.w - 4 * u, u}, c);
+}
+
+void Canvas::stroke_pixel(Rect r, int u, Color c) {
+    u=std::max(1, std::min(u, std::min(r.w, r.h) / 4));
+    fill(Rect{r.x + 2 * u, r.y, r.w - 4 * u, u}, c);                 // top
+    fill(Rect{r.x + 2 * u, r.y + r.h - u, r.w - 4 * u, u}, c);       // bottom
+    fill(Rect{r.x, r.y + 2 * u, u, r.h - 4 * u}, c);                 // left
+    fill(Rect{r.x + r.w - u, r.y + 2 * u, u, r.h - 4 * u}, c);       // right
+    for(const int x : {r.x + u, r.x + r.w - 2 * u})                  // corner steps
+        for(const int y : {r.y + u, r.y + r.h - 2 * u}) fill(Rect{x, y, u, u}, c);
+}
+
 void Canvas::shadow(Rect r, int radius, int spread, unsigned alpha) {
     for(int i=spread;i >= 1;--i) {
         const unsigned a=alpha * (spread - i + 1) / (spread * (spread + 1) / 2 + 1);

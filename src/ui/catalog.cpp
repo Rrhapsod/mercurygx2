@@ -39,6 +39,29 @@ std::string clean(const char *p, size_t n) {
 }
 }
 
+std::string clean_name(const std::string &name) {
+    std::string out;
+    for(size_t i=0;i < name.size();) {
+        const char open=name[i];
+        if(open == '(' || open == '[') {
+            const char close=open == '(' ? ')' : ']';
+            const size_t end=name.find(close, i + 1);
+            if(end != std::string::npos) {
+                const std::string inner=name.substr(i + 1, end - i - 1);
+                if(open == '(' && lower(inner).rfind("disc ", 0) == 0) out+="(" + inner + ")";
+                i=end + 1;
+                continue;
+            }
+        }
+        out+=name[i++];
+    }
+    /* collapse the spaces left behind */
+    std::string tidy;
+    for(const char ch : out) if(!(ch == ' ' && (tidy.empty() || tidy.back() == ' '))) tidy+=ch;
+    while(!tidy.empty() && (tidy.back() == ' ' || tidy.back() == '-' || tidy.back() == '_')) tidy.pop_back();
+    return tidy.empty() ? name : tidy;
+}
+
 bool read_disc_header(const std::string &cue, std::string &product, std::string &areas) {
     FILE *f=std::fopen(cue.c_str(), "r");
     if(!f) return false;
@@ -98,6 +121,33 @@ unsigned region_for(const std::string &areas) {
         if(a == 'E') return 12;
     }
     return 1;
+}
+
+std::vector<unsigned> region_candidates(const std::string &areas, const std::string &name) {
+    /* 0.3.0: the first area of the disc is not the release. Physical 75b:
+       Rayman (USA) lists "TUBK", NiGHTS and Panzer Dragoon II (USA) "JTU";
+       all three got the Japanese BIOS and Rayman stopped at its region
+       check. Order: the region in the file name, then North America,
+       Japan, Europe, only regions the disc accepts. */
+    auto accepts=[&](unsigned r) {
+        if(areas.empty()) return true;
+        const char *set=r == 4 ? "UBL" : r == 1 ? "JTK" : "EA";
+        for(char a : areas) if(std::strchr(set, a)) return true;
+        return false;
+    };
+    std::vector<unsigned> out;
+    auto add=[&](unsigned r) {if(accepts(r) && std::find(out.begin(), out.end(), r) == out.end()) out.push_back(r);};
+    const std::string n=lower(name);
+    struct Tag {const char *text; unsigned region;};
+    static const Tag tags[]={{"usa", 4}, {"brazil", 4}, {"world", 4}, {"europe", 12}, {"germany", 12}, {"france", 12}, {"spain", 12},
+                             {"italy", 12}, {"uk)", 12}, {"japan", 1}, {"asia", 1}, {"korea", 1}};
+    size_t best=std::string::npos;unsigned first=0;
+    for(const auto &t : tags) {const size_t at=n.find(t.text);if(at != std::string::npos && at < best) {best=at;first=t.region;}}
+    if(first) add(first);
+    for(const auto &t : tags) if(n.find(t.text) != std::string::npos) add(t.region);
+    add(4);add(1);add(12);
+    if(out.empty()) out.push_back(region_for(areas));
+    return out;
 }
 
 Catalog::~Catalog() {cancel();}

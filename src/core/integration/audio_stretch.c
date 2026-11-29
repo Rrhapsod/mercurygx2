@@ -27,9 +27,10 @@ void mgx_stretch_push(MgxStretch *s,const int16_t *stereo,uint32_t n) {
 /* Score of one candidate offset: normalized cross-correlation with s->mid
  * over both channels, every `step`-th frame. corr*|corr|/energy orders
  * candidates like corr/sqrt(energy) without a square root (Espresso has no
- * hardware fsqrt). Samples >>4 keep the 32-bit sums from overflowing. */
+ * hardware fsqrt). Samples >>4; 79: 64-bit sums (full-scale stereo over
+ * 441 frames reaches 3.7e9 and overflowed the old 32-bit energy sum). */
 static float score(const MgxStretch *s,const int16_t *seg,uint32_t step) {
-    int32_t corr=0,energy=1;uint32_t i;
+    int64_t corr=0,energy=1;uint32_t i;
     for(i=0;i<OVL*2;i+=step*2) {
         const int32_t a0=s->mid[i]>>4,b0=seg[i]>>4,a1=s->mid[i+1]>>4,b1=seg[i+1]>>4;
         corr+=a0*b0+a1*b1;energy+=b0*b0+b1*b1;
