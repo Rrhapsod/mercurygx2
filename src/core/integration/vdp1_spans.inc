@@ -12,7 +12,9 @@ static int MercuryReplaceSpan(int x1,int y,int x2,int y2,double line,double step
  int count=abs(dx)+1,left=MIN(x1,x2),right=MAX(x1,x2);
  /* Preserve the last fetched pixel, even for a completely clipped line.
   * The original's encoding7 can observe this state in a later command. */
- getpixel((int)line,(int)((count-1)*step),cmd,ram);
+ MGX_LANE_DECL(regs);
+ getpixel((int)line,(int)((count-1)*step),cmd,ram,regs);
+ if(MGX_LANE_ROW_OUT(y))return 1; /* another lane's row (interlace 1: the row is y) */
  if(y<0 || y>regs->systemclipY2 || vdp1width<=0)return 1;
  left=MAX(left,0);right=MIN(right,regs->systemclipX2);
  int base=y*vdp1width;

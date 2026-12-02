@@ -136,7 +136,9 @@
 	rlwinm r6, r6, 6, 10, 11		//sector bits of physical(): 0x300000
 	rlwinm r9, r3, 0, 12, 31
 	or r9, r9, r6
-#ifdef MERCURYGX2_SETA_CODE_MAP
+#if defined(MERCURYGX2_SETA_CODE_MAP) && defined(MERCURYGX2_SETA_CODE_FINE)
+	srwi r9, r9, 3					//8-byte source units (runtime.c SETA_CODE_FINE)
+#elif defined(MERCURYGX2_SETA_CODE_MAP)
 	srwi r9, r9, 5					//32-byte source units (runtime.c SETA_CODE_MAP)
 #else
 	srwi r9, r9, 8

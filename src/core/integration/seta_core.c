@@ -135,8 +135,34 @@ void seta_ifetch_hook(u32 pc,u32 len) {
  for(u32 line=pc&~15u;line<pc+len;line+=16) {DC_BEGIN (void)cache_memory_read_w(c,&c->onchip.cache,line);DC_END}
 }
 #endif
+#ifdef MERCURYGX2_SETA_WAITS
+/* 80: the SH-2's wait states on the external buses, as the interpreter
+ * charges them (sh2cache.c cache-through timings, the same table): every
+ * device access (SMPC, CS0-2, sound RAM and SCSP, VDP1, VDP2, SCU) adds its
+ * wait to the running cycle count. Work RAM and the BIOS cost nothing extra
+ * (cache hits on the console; the generated code reads them directly).
+ * Without them the SH-2 ran too fast against the devices (Marvel Super
+ * Heroes vs. Street Fighter: an SCU DSP run overran into the VDP1 command
+ * queue pointer, crash; the interpreter with its timings ran clean). */
+extern int get_cache_through_timing_read_byte_word(u32);
+extern int get_cache_through_timing_read_long(u32);
+extern int get_cache_through_timing_write_byte_word(u32);
+extern int get_cache_through_timing_write_long(u32);
+unsigned long long mgx_seta_wait_cycles[2];
+static inline void seta_wait(u32 a,unsigned n,int write) {
+ const u32 r=(a>>16)&0xFFF;
+ if(r<=0x00F || (r>=0x018 && r<=0x02F) || r>=0x600 || !owner)return; /* BIOS, backup RAM, low/high work RAM */
+ const int w=write?(n==4?get_cache_through_timing_write_long(a):get_cache_through_timing_write_byte_word(a))
+                  :(n==4?get_cache_through_timing_read_long(a):get_cache_through_timing_read_byte_word(a));
+ if(w>0) {const unsigned i=owner->isslave!=0;native_cpu[i].cycles+=w;mgx_seta_wait_cycles[i]+=(unsigned)w;}
+}
+#define SETA_WAIT(a,n,wr) seta_wait((a),(n),(wr))
+#else
+#define SETA_WAIT(a,n,wr) ((void)0)
+#endif
 static int read_bus(void *opaque,u32 a,unsigned n,u32 *v) {
  (void)opaque;if(!owner)return 0;
+ SETA_WAIT(a,n,0);
  DC_BEGIN
  if(n==1)*v=owner->MappedMemoryReadByte(owner,a);
  else if(n==2)*v=owner->MappedMemoryReadWord(owner,a);
@@ -147,6 +173,7 @@ static int read_bus(void *opaque,u32 a,unsigned n,u32 *v) {
 }
 static int write_bus(void *opaque,u32 a,unsigned n,u32 v) {
  (void)opaque;if(!owner)return 0;
+ SETA_WAIT(a,n,1);
  DC_BEGIN
  if(n==1)owner->MappedMemoryWriteByte(owner,a,v);
  else if(n==2)owner->MappedMemoryWriteWord(owner,a,v);
@@ -261,14 +288,18 @@ static int idle_fold(SH2_struct *c,u32 budget,unsigned i) {
  if(!mgx_idle_check(&bus,pc,&s0,&s1,w,&nw,&idle_cache[i],NULL,NULL)) {
   idle_miss[i][slot].pc=pc;idle_miss[i][slot].wait=512;return 0;
  }
- /* Only loops that write nothing. Loops that store (stack frames of calls,
-    flags) are predicted correctly (PPC verification), but folding Marvel's
-    master loop of that kind changes the timing enough to expose a palette
-    copy to a wrong buffer (round 65; under investigation): not folded. */
+ /* Only loops that write nothing, unless IDLE_WRITES. Loops that store
+    (stack frames of calls, flags) are predicted correctly (PPC verification);
+    in round 65 folding Marvel's master loop of that kind exposed a palette
+    copy to a wrong buffer, which round 69 traced to the SCU DSP DMA being
+    queued (SCU_DSP_DMA_NOW). 0.3.1 (IDLE_WRITES): with it, the whole
+    physical-74 Marvel session (11661 frames) replays without a fault and
+    with the same game; the master's CD wait loop (a call that pushes
+    registers and clears a flag every pass) is folded. */
 #ifdef MGX_IDLE_DEBUG
  {static int allwrites=-1;if(allwrites<0)allwrites=getenv("MGX_IDLE_ALLWRITES")!=NULL;
   if(!allwrites && nw) {idle_cache[i].valid=0;idle_miss[i][slot].pc=pc;idle_miss[i][slot].wait=512;return 0;}}
-#else
+#elif !defined(MERCURYGX2_IDLE_WRITES)
  if(nw) {idle_cache[i].valid=0;idle_miss[i][slot].pc=pc;idle_miss[i][slot].wait=512;return 0;}
 #endif
  /* Commit pass 1: its writes in order through the CPU's own write path
@@ -300,7 +331,11 @@ static int idle_fold(SH2_struct *c,u32 budget,unsigned i) {
  * pass leaves exactly the state of the first, it would loop to the end of the
  * slice, so the rest of the slice is consumed with that state. Writes, delay
  * slots, other memory or a loop exit run normally. */
-typedef struct {u32 r[16],pr;int t;} PollState;
+typedef struct {u32 r[16],pr;int t;
+#ifdef MERCURYGX2_POLL_COUNT
+ unsigned touched,instrs,extra,counter;u32 step; /* registers read, instructions and branch cycles of a pass; delay-slot add #imm,Rn */
+#endif
+} PollState;
 static int poll_read(SH2_struct *c,u32 a,unsigned size,u32 *v) {
  if(a&(size-1))return 0;
  if(a>=0xFFFFFE10 && a<0xFFFFFE20) {}                  /* own FRT registers */
@@ -332,9 +367,24 @@ static int poll_test(u16 op,const u32 *r,int *t) {
 /* One pass from the loop head; 1 when it ends by branching back to it. */
 static int poll_pass(SH2_struct *c,u32 head,PollState *st) {
  u32 pc=head;
+#ifdef MERCURYGX2_POLL_COUNT
+ st->touched=0;st->instrs=0;st->extra=0;st->counter=16;st->step=0;
+#endif
  for(unsigned k=0;k<12;++k,pc+=2) {
   u16 op;if(!FOLD_FETCH(c,pc,&op))return 0;
   const unsigned n=(op>>8)&15,m=(op>>4)&15,d=op&0xFF;u32 *r=st->r,v;
+#ifdef MERCURYGX2_POLL_COUNT
+  st->touched|=1u<<n|1u<<m|1u;++st->instrs; /* conservative: every register field (and R0) counts as read */
+  if((op>>8)==0x8D || (op>>8)==0x8F) { /* 80: bt/s, bf/s back to the head with "add #imm,Rn" in the delay slot */
+   u16 ds;int t;
+   if(pc+4+(u32)((s32)(s8)d*2)!=head || !FOLD_FETCH(c,pc+2,&ds) || (ds&0xF000)!=0x7000)return 0;
+   t=((op>>8)==0x8D)==(st->t!=0);
+   if(!t)return 0;
+   st->counter=(ds>>8)&15;st->step=(u32)(s32)(s8)(ds&0xFF);r[st->counter]+=st->step;
+   st->instrs+=1;st->extra=1; /* Seta: one cycle per instruction, one more for the taken delayed branch */
+   return 1;
+  }
+#endif
   if((op&0xF00C)==0x6000 && (op&3)!=3) {if(!poll_read(c,r[m],1u<<(op&3),&v))return 0;r[n]=v;continue;}
   if((op&0xF000)==0x5000) {if(!poll_read(c,r[m]+(op&15)*4,4,&v))return 0;r[n]=v;continue;}
   if((op&0xFF00)==0x8400) {if(!poll_read(c,r[m]+(op&15),1,&v))return 0;r[0]=v;continue;}
@@ -367,21 +417,73 @@ static int poll_pass(SH2_struct *c,u32 head,PollState *st) {
   {int t;if(poll_test(op,r,&t)) {st->t=t;continue;}}
   if((op>>8)==0x89 || (op>>8)==0x8B) {
    if(pc+4+(u32)((s32)(s8)d*2)!=head)return 0;
+#ifdef MERCURYGX2_POLL_COUNT
+   st->extra=2;
+#endif
    return ((op>>8)==0x89)==(st->t!=0);
   }
   return 0;
  }
  return 0;
 }
+#ifdef MERCURYGX2_POLL_COUNT
+unsigned long long mgx_poll_count_folds[2];
+/* 80: a wait loop that also counts its turns in a register (NiGHTS into
+ * Dreams' slave: "mov.b @FTCSR,R0; tst R1,R0; bt/s head; add #1,R4", its
+ * idle meter). Both passes agree except the counter, which no instruction of
+ * the loop reads: the turns that fit in the slice are taken at once, as
+ * generated code runs them (whole blocks until the budget is reached), the
+ * counter advanced by turns x step and the cycles by turns x cost. */
+static int poll_count_fold(SH2_struct *c,u32 budget,unsigned i,const PollState *start,const PollState *a,const PollState *b) {
+ const unsigned k=a->counter;
+ if(k>15 || a->counter!=b->counter || a->step!=b->step || (a->touched&(1u<<k)) || (b->touched&(1u<<k)))return 0;
+ if(a->t!=b->t || a->pr!=b->pr)return 0;
+ for(unsigned r=0;r<16;++r)
+  if(r!=k ? a->r[r]!=b->r[r] : (a->r[r]-start->r[r]!=a->step || b->r[r]-a->r[r]!=b->step))return 0;
+ const u32 cost=a->instrs+a->extra;
+ if(!cost || c->cycles>=budget)return 0;
+ const u32 turns=(budget-c->cycles+cost-1)/cost;
+ memcpy(c->regs.R,a->r,sizeof(a->r)); /* the other registers as after any pass */
+ c->regs.R[k]=start->r[k]+turns*a->step;c->regs.PR=a->pr;c->regs.SR.part.T=(unsigned)a->t;
+ c->cycles+=turns*cost;++mgx_poll_count_folds[i];++poll_folds[i];
+ return 1;
+}
+#endif
 static int poll_fold(SH2_struct *c,u32 budget,unsigned i) {
  PollState a,b;
  memcpy(a.r,c->regs.R,sizeof(a.r));a.pr=c->regs.PR;a.t=c->regs.SR.part.T;
+#ifdef MERCURYGX2_POLL_COUNT
+ const PollState start=a;
+#endif
  if(!poll_pass(c,c->regs.PC,&a))return 0;
- b=a;if(!poll_pass(c,c->regs.PC,&b) || memcmp(&a,&b,sizeof(a)))return 0;
+ b=a;if(!poll_pass(c,c->regs.PC,&b))return 0;
+#ifdef MERCURYGX2_POLL_COUNT
+ if(a.counter<16)return poll_count_fold(c,budget,i,&start,&a,&b);
+ if(memcmp(a.r,b.r,sizeof(a.r)) || a.pr!=b.pr || a.t!=b.t)return 0;
+#else
+ if(memcmp(&a,&b,sizeof(a)))return 0;
+#endif
  memcpy(c->regs.R,a.r,sizeof(a.r));c->regs.PR=a.pr;c->regs.SR.part.T=(unsigned)a.t;
  c->cycles=budget;++poll_folds[i];
  return 1;
 }
+#endif
+#ifdef MGX_SETA_READ_HIST
+/* Test builds only: device reads of generated code by address and SH-2
+ * (with the slice start PC); the runner prints them (mgx_seta_read_hist). */
+static struct {u32 a,pc;unsigned cpu;unsigned long long n;} rh[1024];
+int mgx_seta_read_hist(int k,u32 *a,u32 *pc,unsigned *cpu,unsigned long long *n) {
+ if(k<0 || k>=1024) {return 0;}
+ *a=rh[k].a;*pc=rh[k].pc;*cpu=rh[k].cpu;*n=rh[k].n;return 1;
+}
+static void rh_note(u32 a) {
+ const unsigned cpu=owner->isslave!=0;const u32 pc=owner->regs.PC;
+ unsigned h=((a*2654435761u)^(pc*40503u)^cpu)>>22;
+ for(unsigned p=0;p<1024;++p) {unsigned i=(h+p)&1023;if(rh[i].n && (rh[i].a!=a || rh[i].pc!=pc || rh[i].cpu!=cpu))continue;rh[i].a=a;rh[i].pc=pc;rh[i].cpu=cpu;++rh[i].n;return;}
+}
+#define MGX_READ_HIST(a) rh_note(a)
+#else
+#define MGX_READ_HIST(a) ((void)0)
 #endif
 #ifdef MERCURYGX2_SETA_DEVICE_READ
 /* MappedMemoryRead*Nocache for areas 0, 1 and 5 is exactly one call through
@@ -391,7 +493,9 @@ static int poll_fold(SH2_struct *c,u32 budget,unsigned i) {
 #define DEVICE_READ(name,type,list,full,nocache) \
  static type name(u32 a) { \
   unsigned area=a>>29; \
-  if(!owner)return 0; \
+  if(!owner) {return 0;} \
+  SETA_WAIT(a,sizeof(type),0); \
+  MGX_READ_HIST(a); \
   if(owner->full==nocache && (area==0 || area==1 || area==5))return owner->list[(a>>16)&0xFFF](owner,a); \
   {DC_BEGIN const type dv=owner->full(owner,a);DC_END return dv;} \
  }
@@ -404,6 +508,9 @@ DEVICE_READ(device_read32,u32,ReadLongList,MappedMemoryReadLong,MappedMemoryRead
  * which generated code runs with owner==c; direct_reads is kept. */
 static void route(SH2_struct *c) {
  if(!c) {seta_route.ctx=0;return;}
+#ifdef MERCURYGX2_SETA_WAITS
+ seta_route.ctx=0;return; /* device reads through C (device_read*), which charge the wait */
+#endif
  seta_route.full[0]=(u32)(uintptr_t)&c->MappedMemoryReadByte;
  seta_route.full[1]=(u32)(uintptr_t)&c->MappedMemoryReadWord;
  seta_route.full[2]=(u32)(uintptr_t)&c->MappedMemoryReadLong;

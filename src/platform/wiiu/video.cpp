@@ -258,6 +258,7 @@ void video_present_waits(uint64_t out[10]) {
  * in physical 72. The menu draws on both screens, so after it the black
  * presentations start again. */
 void video_set_game_screen(unsigned screen) {game_screen=screen?1u:0u;unused_blank=3;}
+void video_set_aspect(unsigned aspect) {gpu_presenter_set_aspect(aspect);}
 namespace {bool fps_overlay=false;}
 void video_set_fps_overlay(bool on) {fps_overlay=on;}
 void video_draw_frame(const uint8_t *rgba,unsigned width,unsigned height,const char *status) {

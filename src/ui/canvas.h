@@ -50,6 +50,8 @@ public:
     void blend_mask(int x, int y, const uint8_t *mask, int w, int h, int stride, Color c);
     // RGBA image scaled (bilinear) into dst, with an overall opacity.
     void draw_image(Rect dst, const uint8_t *rgba, int w, int h, unsigned opacity=255, int radius=0);
+    // 0.3.1: fast bilinear scaling (fixed point) for animations.
+    void draw_image_scaled(Rect dst, const uint8_t *rgba, int w, int h);
 
 private:
     unsigned width_, height_;

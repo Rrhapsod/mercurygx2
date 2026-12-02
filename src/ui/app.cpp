@@ -14,9 +14,11 @@ constexpr int W=1280, H=720;
 constexpr Color c_text=palette::text, c_dim=palette::dim, c_faint=palette::faint, c_mid=palette::mid, c_white=palette::white;
 constexpr Color c_panel=palette::panel, c_panel_hi=palette::panel_hi, c_line=palette::line;
 constexpr double repeat_delay=0.38, repeat_rate=0.075;
+constexpr int cover_prefetch=12;   /* games read ahead on each side of the selection */
+constexpr size_t cover_cache=32;   /* covers kept (base + resting sizes, ~1 MiB each) */
 
 /* Settings rows */
-enum Row {R_SCREEN, R_REGION, R_FRAMESKIP, R_FPS, R_TOUCH, R_FOLDER, R_COVERS, R_NAMES, R_UPDATE, R_LOG, R_ABOUT, R_COUNT};
+enum Row {R_SCREEN, R_ASPECT, R_REGION, R_FRAMESKIP, R_FPS, R_TOUCH, R_FOLDER, R_COVERS, R_NAMES, R_UPDATE, R_LOG, R_ABOUT, R_COUNT};
 
 enum HitId {H_CARD=1, H_HINT, H_ROW, H_LEFT, H_RIGHT, H_FOLDER, H_PAUSE, H_OK, H_PLEFT, H_PRIGHT};
 
@@ -34,6 +36,9 @@ bool file_exists(const std::string &p) {
 const char *bios_file(unsigned region) {
     return region == 4 ? "saturn_bios_U.bin" : region == 12 ? "saturn_bios_E.bin" : "saturn_bios_J.bin";
 }
+/* carousel card size at a distance from the centre (in cards) */
+int carousel_card(float ad) {return int(330 * std::max(0.55f, 1.f - 0.26f * std::min(ad, 1.7f)));}
+int card_inset(int size) {return std::max(6, size / 22);}
 std::string format(const char *fmt, unsigned a, unsigned b=0) {
     char buf[160];
     std::snprintf(buf, sizeof(buf), fmt, a, b);
@@ -49,7 +54,16 @@ App::App(Font &font, Settings &settings, Paths paths, Lang lang, std::string ver
         unsigned cues=0;
         const auto sub=list_folders(def, cues);
         if(cues || !sub.empty()) settings_.games_dir=def;
-        else welcome_=true;
+        else if(!paths_.usb_root.empty()) {
+            /* 0.3.1: or the same folder on a USB drive */
+            for(const char *rel : {"mercurygx2/games", "games"}) {
+                const std::string usb=paths_.usb_root + rel;
+                unsigned n=0;
+                const auto in=list_folders(usb, n);
+                if(n || !in.empty()) {settings_.games_dir=usb;break;}
+            }
+        }
+        if(settings_.games_dir.empty()) welcome_=true;
     }
     if(!settings_.games_dir.empty()) rescan();
 }
@@ -90,7 +104,7 @@ std::string App::display_name(const Game &g) const {return settings_.clean_names
 
 void App::covers_changed() {
     /* look again for the games that had no cover */
-    for(auto &e : covers_) if(e.second.original.empty()) e.second.tried=false;
+    for(auto &e : covers_) if(e.second.base.empty()) {e.second.tried=false;e.second.faces.clear();}
     dirty_=true;
 }
 
@@ -200,7 +214,29 @@ Action App::update(const UiInput &in, double dt) {
     }
     const float diff=target - scroll_;
     if(std::fabs(diff) > 0.002f) {scroll_+=diff * float(std::min(1.0, dt * 12));dirty_=true;}
-    else scroll_=target;
+    else {if(scroll_ != target) dirty_=true;scroll_=target;}
+    moving_=scroll_ != target;
+    /* 0.3.1: covers are read and reduced on idle frames, nearest to the
+       selection first, one per frame, so that moving through the list never
+       waits for a PNG/JPEG decode (tens of ms each on the console) */
+    idle_time_=(nav || in.touch || moving_) ? 0 : idle_time_ + dt;
+    if(screen_ == Screen::Browser && idle_time_ >= 0.25 && a.type == ActionType::None && !catalog_.scanning()) {
+        const auto &games=catalog_.games();
+        const int n=int(games.size());
+        for(int d=0;d <= cover_prefetch;++d) {
+            bool loaded=false;
+            for(const int k : {selected_ + d, selected_ - d}) {
+                if(k < 0 || k >= n) continue;
+                auto it=covers_.find(games[size_t(k)].path);
+                if(it != covers_.end() && it->second.tried) continue;
+                if(cover_entry(games[size_t(k)]).base.empty() && settings_.view == 0)
+                    for(const float ad : {0.f, 1.f, 2.f}) title_face(games[size_t(k)], carousel_card(ad), true); /* resting title cards */
+                loaded=true;
+                break;
+            }
+            if(loaded) break;
+        }
+    }
     return a;
 }
 
@@ -269,9 +305,10 @@ Action App::browser(uint32_t nav, const UiInput &) {
 std::string App::setting_value(int row) const {
     switch(row) {
     case R_SCREEN: return settings_.screen ? t_.gamepad : t_.tv;
+    case R_ASPECT: return settings_.aspect ? t_.a169 : t_.a43;
     case R_REGION: return settings_.region == 1 ? t_.r_jp : settings_.region == 4 ? t_.r_na : settings_.region == 12 ? t_.r_eu : t_.r_auto;
     case R_FRAMESKIP: return settings_.frameskip == 1 ? t_.fs1 : settings_.frameskip == 2 ? t_.fs2 : t_.off;
-    case R_FOLDER: return settings_.games_dir.empty() ? std::string("—") : settings_.games_dir.substr(std::min(settings_.games_dir.size(), paths_.sd_root.size()));
+    case R_FOLDER: return settings_.games_dir.empty() ? std::string("—") : on_usb(settings_.games_dir) ? shown_path(settings_.games_dir) : settings_.games_dir.substr(std::min(settings_.games_dir.size(), paths_.sd_root.size()));
     case R_COVERS: return cover_status_.empty() ? std::string(t_.covers_get) : cover_status_;
     case R_NAMES: return settings_.clean_names ? t_.on : t_.off;
     case R_FPS: return settings_.show_fps ? t_.on : t_.off;
@@ -284,6 +321,7 @@ std::string App::setting_value(int row) const {
 
 void App::change_setting(int row, int d) {
     if(row == R_SCREEN) settings_.screen^=1u;
+    else if(row == R_ASPECT) settings_.aspect^=1u;
     else if(row == R_REGION) {
         static const unsigned order[]={0, 1, 4, 12};
         int k=0;
@@ -315,10 +353,24 @@ Action App::settings_screen(uint32_t nav) {
     return Action{};
 }
 
+bool App::on_usb(const std::string &path) const {
+    return !paths_.usb_root.empty() && path.compare(0, paths_.usb_root.size(), paths_.usb_root) == 0;
+}
+
+const std::string &App::root_of(const std::string &path) const {return on_usb(path) ? paths_.usb_root : paths_.sd_root;}
+
+/* "SD card/mercurygx2/games", "USB drive/games" */
+std::string App::shown_path(const std::string &path) const {
+    const std::string &root=root_of(path);
+    std::string rest=path.size() > root.size() ? path.substr(root.size()) : std::string();
+    if(!rest.empty() && rest[0] != '/') rest="/" + rest;
+    return std::string(on_usb(path) ? t_.usb_drive : t_.sd_card) + rest;
+}
+
 void App::open_folder(const std::string &path) {
     folder_path_=path;
     folders_=list_folders(path, folder_cues_);
-    if(folders_.empty() && !folder_cues_ && path != paths_.sd_root) {
+    if(folders_.empty() && !folder_cues_ && path != root_of(path)) {
         /* missing folder: start from the card root */
         folder_path_=paths_.sd_root;
         folders_=list_folders(folder_path_, folder_cues_);
@@ -328,8 +380,10 @@ void App::open_folder(const std::string &path) {
 }
 
 Action App::folder_screen(uint32_t nav) {
-    const bool at_root=folder_path_ == paths_.sd_root;
-    const int extra=at_root ? 1 : 2;  // "use this folder" (+ "parent folder")
+    const std::string &root=root_of(folder_path_);
+    const bool at_root=folder_path_ == root;
+    const bool other=at_root && !paths_.usb_root.empty();  // 0.3.1: row 1 opens the other device
+    const int extra=at_root && !other ? 1 : 2;  // "use this folder" (+ "parent folder" or other device)
     const int rows=extra + int(folders_.size());
     if(nav & B_UP) folder_focus_=(folder_focus_ + rows - 1) % rows;
     if(nav & B_DOWN) folder_focus_=(folder_focus_ + 1) % rows;
@@ -345,28 +399,28 @@ Action App::folder_screen(uint32_t nav) {
     if(nav & B_Y) use();
     else if(nav & B_A) {
         if(folder_focus_ == 0) use();
-        else if(!at_root && folder_focus_ == 1) open_folder(parent_folder(folder_path_, paths_.sd_root));
+        else if(!at_root && folder_focus_ == 1) open_folder(parent_folder(folder_path_, root));
+        else if(other && folder_focus_ == 1) open_folder(on_usb(folder_path_) ? paths_.sd_root : paths_.usb_root);
         else open_folder(folders_[size_t(folder_focus_ - extra)].path);
     } else if(nav & B_B) {
-        if(!at_root) open_folder(parent_folder(folder_path_, paths_.sd_root));
+        if(!at_root) open_folder(parent_folder(folder_path_, root));
         else if(!welcome_) screen_=Screen::Settings;
     }
     return Action{};
 }
 
 Action App::pause_screen(uint32_t nav) {
-    if(nav & B_UP) pause_focus_=(pause_focus_ + 3) % 4;
-    if(nav & B_DOWN) pause_focus_=(pause_focus_ + 1) % 4;
+    /* rows: resume, game screen, picture shape (0.3.1), frameskip, quit */
+    static const int rows[5]={-1, R_SCREEN, R_ASPECT, R_FRAMESKIP, -1};
+    if(nav & B_UP) pause_focus_=(pause_focus_ + 4) % 5;
+    if(nav & B_DOWN) pause_focus_=(pause_focus_ + 1) % 5;
     Action a;
-    if(nav & (B_LEFT | B_RIGHT)) {
-        const int d=(nav & B_RIGHT) ? 1 : -1;
-        if(pause_focus_ == 1) {change_setting(R_SCREEN, d);a.type=ActionType::ScreenChanged;}
-        if(pause_focus_ == 2) {change_setting(R_FRAMESKIP, d);a.type=ActionType::FrameskipChanged;}
-    }
+    const int row=rows[pause_focus_];
+    const ActionType changed=row == R_FRAMESKIP ? ActionType::FrameskipChanged : ActionType::ScreenChanged;
+    if((nav & (B_LEFT | B_RIGHT)) && row >= 0) {change_setting(row, (nav & B_RIGHT) ? 1 : -1);a.type=changed;}
     if(nav & B_A) {
         if(pause_focus_ == 0) a.type=ActionType::Resume;
-        else if(pause_focus_ == 1) {change_setting(R_SCREEN, 1);a.type=ActionType::ScreenChanged;}
-        else if(pause_focus_ == 2) {change_setting(R_FRAMESKIP, 1);a.type=ActionType::FrameskipChanged;}
+        else if(row >= 0) {change_setting(row, 1);a.type=changed;}
         else {a.type=ActionType::QuitGame;screen_=Screen::Browser;}
     }
     if(nav & (B_B | B_MINUS)) a.type=ActionType::Resume; /* - opens and closes the pause */
@@ -424,14 +478,20 @@ void App::draw_background(Canvas &c) {
     const bool plain=screen_ == Screen::Splash || screen_ == Screen::Starting;
     Canvas &b=plain ? sky_ : background_;
     bool &ready=plain ? sky_ready_ : background_ready_;
-    if(!ready) {draw_sky(b, !plain);ready=true;}
+    if(!ready) {
+        draw_sky(b, !plain);
+        /* 0.3.1: the header's moon and wordmark are part of the background
+           of every screen with a header (pixel art: thousands of fills) */
+        if(!plain) {draw_moon(b, 36, 20, 56);wordmark_w_=draw_wordmark(b, 110, 34, 4);}
+        ready=true;
+    }
     std::memcpy(c.pixels(), b.pixels(), size_t(W) * H * 4);
 }
 
 void App::draw_header(Canvas &c, const std::string &title) {
-    draw_moon(c, 36, 20, 56);
     int x=110;
-    x+=draw_wordmark(c, x, 34, 4);
+    if(screen_ == Screen::Splash || screen_ == Screen::Starting) {draw_moon(c, 36, 20, 56);x+=draw_wordmark(c, x, 34, 4);}
+    else x+=wordmark_w_;
     if(!title.empty()) {
         c.fill(Rect{x + 24, 34, 4, 28}, c_line);
         font_.draw(c, x + 46, 32, title, 28, c_dim);
@@ -493,68 +553,131 @@ void App::draw_badges(Canvas &c, int x, int y, const Game &g) {
     }
 }
 
-const Image *App::cover(const Game &g, int max_w, int max_h) {
+App::CoverEntry &App::cover_entry(const Game &g) {
     auto &e=covers_[g.path];
     e.used=++cover_clock_;
     if(!e.tried) {
         e.tried=true;
         const std::string base=paths_.covers_dir + "/";
         const std::string names[]={g.name, g.product};
+        Image original;
         for(const auto &n : names) {
             if(n.empty()) continue;
             for(const char *ext : {".png", ".jpg", ".jpeg"})
-                if(load_image(base + n + ext, e.original)) goto loaded;
+                if(load_image(base + n + ext, original)) goto loaded;
         }
     loaded:;
-        /* keep at most 48 covers */
-        if(covers_.size() > 48) {
+        /* 0.3.1: reduced once; every card size is made from this */
+        if(!original.empty()) e.base=(original.w > 320 || original.h > 320) ? fit_resize(original, 320, 320) : std::move(original);
+        /* and the carousel's resting sizes made now, so that the frame where
+           the carousel stops does not resample every card */
+        if(!e.base.empty() && settings_.view == 0)
+            for(const float ad : {0.f, 1.f, 2.f}) {
+                const int size=carousel_card(ad), m=size - 2 * card_inset(size);
+                e.scaled.emplace(long(m) * 4096 + m, fit_resize(e.base, m, m));
+            }
+        /* keep at most cover_cache covers */
+        if(covers_.size() > cover_cache) {
             auto oldest=covers_.end();
             for(auto it=covers_.begin();it != covers_.end();++it)
                 if(it->first != g.path && (oldest == covers_.end() || it->second.used < oldest->second.used)) oldest=it;
             if(oldest != covers_.end()) covers_.erase(oldest);
         }
     }
-    auto &again=covers_[g.path];
-    if(again.original.empty()) return nullptr;
+    return covers_[g.path];
+}
+
+bool App::has_cover(const Game &g) {return !cover_entry(g).base.empty();}
+
+const Image *App::cover(const Game &g, int max_w, int max_h) {
+    CoverEntry &e=cover_entry(g);
+    if(e.base.empty()) return nullptr;
     const long key=long(max_w) * 4096 + max_h;
-    auto it=again.scaled.find(key);
-    if(it == again.scaled.end()) {
-        if(again.scaled.size() > 3) again.scaled.clear();
-        it=again.scaled.emplace(key, fit_resize(again.original, max_w, max_h)).first;
+    auto it=e.scaled.find(key);
+    if(it == e.scaled.end()) {
+        if(e.scaled.size() >= 8) e.scaled.erase(e.scaled.begin());
+        it=e.scaled.emplace(key, fit_resize(e.base, max_w, max_h)).first;
     }
     return &it->second;
 }
 
-void App::draw_card(Canvas &c, Rect r, const Game &g, unsigned op, bool focused) {
+/* title card: a grey slab with a moon rising, a few stars and the title */
+void App::draw_title_face(Canvas &c, Rect r, const Game &g) {
     const int u=std::max(2, r.w / 90);
     const unsigned h=hash(g.name);
     const std::string name=display_name(g);
+    const uint8_t lv=uint8_t(22 + h % 14);
+    c.fill_pixel(r, u, Color{lv, lv, uint8_t(lv + 4), 255});
+    c.clip(Rect{r.x + u, r.y + u, r.w - 2 * u, r.h - 2 * u});
+    const int msize=moon_art_size() * std::max(1, r.w / 110);
+    draw_moon(c, r.x + r.w - msize * 2 / 3, r.y - msize / 3, msize, 255, 150);
+    unsigned seed=h;
+    for(int k=0;k < 9;++k) {
+        seed=seed * 1103515245u + 12345u;
+        const int sx=r.x + int((seed >> 8) % unsigned(r.w)), sy=r.y + int((seed >> 16) % unsigned(r.h / 2));
+        c.fill(Rect{sx, sy, u, u}, with_alpha(c_text, 90 + (seed >> 4) % 120));
+    }
+    c.gradient_v(Rect{r.x, r.y + r.h / 2, r.w, r.h / 2}, rgb(0x000000, 0), rgb(0x000000, 120));
+    const int size=std::max(16, r.w / 10);
+    const auto lines=font_.wrap(name, size, r.w - r.w / 6, 3);
+    int y=r.y + r.h - r.h / 12 - int(lines.size()) * (size + 6);
+    for(const auto &l : lines) {font_.draw(c, r.x + r.w / 12, y, l, size, c_text, true);y+=size + 6;}
+    c.unclip();
+    c.stroke_pixel(r, u, rgb(0x3A3E47));
+}
+
+/* 0.3.1: the title card drawn once per size into an image whose pixels
+   outside the stepped corners are transparent */
+const Image *App::title_face(const Game &g, int size, bool create) {
+    CoverEntry &e=cover_entry(g);
+    const std::string name=display_name(g);
+    if(e.face_name != name) {e.faces.clear();e.face_name=name;}
+    auto it=e.faces.find(size);
+    if(it != e.faces.end()) return &it->second;
+    if(!create || size <= 0) return nullptr;
+    if(e.faces.size() >= 8) e.faces.erase(e.faces.begin());
+    Canvas tmp{static_cast<unsigned>(size), static_cast<unsigned>(size)};
+    tmp.clear(Color{0, 0, 0, 255});
+    draw_title_face(tmp, Rect{0, 0, size, size}, g);
+    Image img;
+    img.w=size;img.h=size;
+    img.rgba.assign(tmp.pixels(), tmp.pixels() + size_t(size) * size * 4);
+    const int u=std::max(1, std::min(std::max(2, size / 90), size / 4));
+    auto clear=[&](int x0, int x1, int y) {for(int x=x0;x < x1;++x) img.rgba[(size_t(y) * size + x) * 4 + 3]=0;};
+    for(int k=0;k < u;++k) {
+        clear(0, 2 * u, k);clear(size - 2 * u, size, k);
+        clear(0, u, u + k);clear(size - u, size, u + k);
+        clear(0, u, size - 2 * u + k);clear(size - u, size, size - 2 * u + k);
+        clear(0, 2 * u, size - u + k);clear(size - 2 * u, size, size - u + k);
+    }
+    return &e.faces.emplace(size, std::move(img)).first->second;
+}
+
+void App::draw_card(Canvas &c, Rect r, const Game &g, unsigned op, bool focused) {
+    const int u=std::max(2, r.w / 90);
     /* 0.3.0: the cover fits inside the card (no crop), with a margin */
-    const int inset=std::max(6, r.w / 22);
-    if(const Image *img=cover(g, r.w - 2 * inset, r.h - 2 * inset)) {
+    const int inset=card_inset(r.w);
+    CoverEntry &e=cover_entry(g);
+    if(!e.base.empty()) {
         c.fill_pixel(r, u, rgb(0x111318));
-        c.draw_image(Rect{r.x + (r.w - img->w) / 2, r.y + (r.h - img->h) / 2, img->w, img->h}, img->rgba.data(), img->w, img->h);
-        c.stroke_pixel(r, u, c_line);
-    } else {
-        /* title card: a grey slab with a moon rising, a few stars and the title */
-        const uint8_t lv=uint8_t(22 + h % 14);
-        c.fill_pixel(r, u, Color{lv, lv, uint8_t(lv + 4), 255});
-        c.clip(Rect{r.x + u, r.y + u, r.w - 2 * u, r.h - 2 * u});
-        const int msize=moon_art_size() * std::max(1, r.w / 110);
-        draw_moon(c, r.x + r.w - msize * 2 / 3, r.y - msize / 3, msize, 255, 150);
-        unsigned seed=h;
-        for(int k=0;k < 9;++k) {
-            seed=seed * 1103515245u + 12345u;
-            const int sx=r.x + int((seed >> 8) % unsigned(r.w)), sy=r.y + int((seed >> 16) % unsigned(r.h / 2));
-            c.fill(Rect{sx, sy, u, u}, with_alpha(c_text, 90 + (seed >> 4) % 120));
+        const int mw=r.w - 2 * inset, mh=r.h - 2 * inset;
+        const long key=long(mw) * 4096 + mh;
+        auto it=e.scaled.find(key);
+        if(it != e.scaled.end() || !moving_) {
+            const Image *img=cover(g, mw, mh);
+            c.draw_image(Rect{r.x + (r.w - img->w) / 2, r.y + (r.h - img->h) / 2, img->w, img->h}, img->rgba.data(), img->w, img->h);
+        } else {
+            /* moving: scaled from the base, the size fit_resize would give */
+            const Image &b=e.base;
+            const double s=std::min(double(mw) / b.w, double(mh) / b.h);
+            const int w=std::max(1, int(b.w * s + 0.5)), h=std::max(1, int(b.h * s + 0.5));
+            c.draw_image_scaled(Rect{r.x + (r.w - w) / 2, r.y + (r.h - h) / 2, w, h}, b.rgba.data(), b.w, b.h);
         }
-        c.gradient_v(Rect{r.x, r.y + r.h / 2, r.w, r.h / 2}, rgb(0x000000, 0), rgb(0x000000, 120));
-        const int size=std::max(16, r.w / 10);
-        const auto lines=font_.wrap(name, size, r.w - r.w / 6, 3);
-        int y=r.y + r.h - r.h / 12 - int(lines.size()) * (size + 6);
-        for(const auto &l : lines) {font_.draw(c, r.x + r.w / 12, y, l, size, c_text, true);y+=size + 6;}
-        c.unclip();
-        c.stroke_pixel(r, u, rgb(0x3A3E47));
+        c.stroke_pixel(r, u, c_line);
+    } else if(const Image *face=title_face(g, r.w, !moving_)) {
+        c.draw_image(r, face->rgba.data(), face->w, face->h);
+    } else {
+        draw_title_face(c, r, g); /* moving: drawn directly (cheaper than scaling a face) */
     }
     if(op < 255) c.fill_pixel(r, u, with_alpha(palette::sky, 255 - op)); /* far cards fade into the sky */
     if(focused) c.stroke_pixel(Rect{r.x - 3 * u - 2, r.y - 3 * u - 2, r.w + 6 * u + 4, r.h + 6 * u + 4}, u + 1, c_white);
@@ -570,7 +693,7 @@ void App::draw_carousel(Canvas &c) {
     for(const auto &o : order) {
         const int k=o.second;
         const float d=k - scroll_, ad=std::fabs(d);
-        const int size=int(330 * std::max(0.55f, 1.f - 0.26f * std::min(ad, 1.7f)));
+        const int size=carousel_card(ad);
         const float off=(ad <= 1 ? ad * 270.f : 270.f + (ad - 1) * 190.f) * (d < 0 ? -1.f : 1.f);
         const int cx=int(W / 2 + off), cy=300;
         const unsigned op=unsigned(255 - std::min(170.f, ad * 75.f));
@@ -604,7 +727,7 @@ void App::draw_grid(Canvas &c) {
         if(y < -card || y > H) continue;
         const Rect r{x0 + col * (card + gap), y, card, card};
         draw_card(c, r, games[size_t(k)], 255, k == selected_);
-        if(cover(games[size_t(k)], card - 2 * std::max(6, card / 22), card - 2 * std::max(6, card / 22))) { /* title cards already show the name */
+        if(has_cover(games[size_t(k)])) { /* title cards already show the name */
             const std::string name=font_.fit(display_name(games[size_t(k)]), 20, card);
             font_.draw(c, r.x + (card - font_.measure(name, 20)) / 2, y + card + 14, name, 20, k == selected_ ? c_text : c_dim);
         }
@@ -681,11 +804,11 @@ void App::draw_arrow(Canvas &c, int cx, int cy, int size, bool right, Color colo
 
 void App::draw_settings(Canvas &c) {
     draw_header(c, t_.settings);
-    const char *labels[R_COUNT]={t_.s_screen, t_.s_region, t_.s_frameskip, t_.s_fps, t_.s_touch, t_.s_folder, t_.s_covers, t_.s_names, t_.s_update, t_.s_log, t_.s_about};
-    const char *descs[R_COUNT]={t_.s_screen_d, t_.s_region_d, t_.s_frameskip_d, t_.s_fps_d, t_.s_touch_d, t_.s_folder_d, t_.s_covers_d, t_.s_names_d, t_.s_update_d, t_.s_log_d, t_.s_about_d};
+    const char *labels[R_COUNT]={t_.s_screen, t_.s_aspect, t_.s_region, t_.s_frameskip, t_.s_fps, t_.s_touch, t_.s_folder, t_.s_covers, t_.s_names, t_.s_update, t_.s_log, t_.s_about};
+    const char *descs[R_COUNT]={t_.s_screen_d, t_.s_aspect_d, t_.s_region_d, t_.s_frameskip_d, t_.s_fps_d, t_.s_touch_d, t_.s_folder_d, t_.s_covers_d, t_.s_names_d, t_.s_update_d, t_.s_log_d, t_.s_about_d};
     const Rect p{140, 90, 1000, 570};
     panel(c, p);
-    constexpr int step=43, row_hgt=40;
+    constexpr int step=39, row_hgt=36; /* 0.3.1: 12 rows */
     for(int k=0;k < R_COUNT;++k) {
         const Rect r{p.x + 18, p.y + 14 + k * step, p.w - 36, row_hgt};
         const bool f=k == focus_;
@@ -718,7 +841,9 @@ void App::draw_settings(Canvas &c) {
 
 void App::draw_folder(Canvas &c) {
     draw_header(c, t_.choose_folder);
-    const bool at_root=folder_path_ == paths_.sd_root;
+    const std::string &root=root_of(folder_path_);
+    const bool at_root=folder_path_ == root;
+    const bool other=at_root && !paths_.usb_root.empty();
     const Rect p{140, 106, 1000, 540};
     panel(c, p);
     int y0=p.y + 18;
@@ -727,10 +852,10 @@ void App::draw_folder(Canvas &c) {
         font_.draw(c, p.x + 30, y0 + 38, font_.fit(t_.welcome_hint, 22, p.w - 60), 22, c_dim);
         y0+=78;
     }
-    const std::string shown=folder_path_.size() > paths_.sd_root.size() ? std::string(t_.sd_card) + folder_path_.substr(paths_.sd_root.size()) : std::string(t_.sd_card);
+    const std::string shown=shown_path(folder_path_);
     font_.draw(c, p.x + 30, y0, font_.fit(shown, 24, p.w - 60), 24, c_mid);
     y0+=40;
-    const int extra=at_root ? 1 : 2, rows=extra + int(folders_.size());
+    const int extra=at_root && !other ? 1 : 2, rows=extra + int(folders_.size());
     const int visible=welcome_ ? 6 : 7;
     if(folder_focus_ > folder_top_ + visible - 1) folder_top_=folder_focus_ - visible + 1;
     for(int k=folder_top_;k < std::min(rows, folder_top_ + visible);++k) {
@@ -743,6 +868,7 @@ void App::draw_folder(Canvas &c) {
             label=std::string(t_.use_folder) + "  ·  " + (folder_cues_ == 1 ? std::string(t_.games_here_1) : folder_cues_ ? format(t_.games_here_n, folder_cues_) : std::string(t_.with_subfolders));
             col=f ? c_white : c_mid;
         } else if(!at_root && k == 1) label=std::string(".. ") + t_.up_folder;
+        else if(other && k == 1) label=std::string("» ") + (on_usb(folder_path_) ? t_.sd_card : t_.usb_drive);
         else label=folders_[size_t(k - extra)].name;
         font_.draw(c, r.x + 24, r.y + 10, font_.fit(label, 25, r.w - 48), 25, col, f);
         hits_.push_back(Hit{r, H_FOLDER, k});
@@ -769,18 +895,19 @@ void App::draw_about(Canvas &c) {
 
 void App::draw_pause(Canvas &c) {
     draw_header(c, t_.paused);
-    const Rect p{290, 130, 700, 470};
+    const Rect p{290, 110, 700, 530};
     panel(c, p);
     font_.draw(c, p.x + 36, p.y + 28, font_.fit(pause_game_, 30, p.w - 72), 30, c_text, true);
-    const std::string rows[]={t_.resume, std::string(t_.s_screen), std::string(t_.s_frameskip), t_.quit_game};
-    for(int k=0;k < 4;++k) {
-        const Rect r{p.x + 18, p.y + 90 + k * 70, p.w - 36, 60};
+    const std::string rows[]={t_.resume, std::string(t_.s_screen), std::string(t_.s_aspect), std::string(t_.s_frameskip), t_.quit_game};
+    static const int setting[5]={-1, R_SCREEN, R_ASPECT, R_FRAMESKIP, -1};
+    for(int k=0;k < 5;++k) {
+        const Rect r{p.x + 18, p.y + 86 + k * 70, p.w - 36, 60};
         const bool f=k == pause_focus_;
         if(f) focus_box(c, r);
         font_.draw(c, r.x + 26, r.y + 14, rows[k], 28, f ? c_text : c_dim, f);
         hits_.push_back(Hit{r, H_PAUSE, k});
-        if(k == 1 || k == 2) {
-            const std::string v=setting_value(k == 1 ? R_SCREEN : R_FRAMESKIP);
+        if(setting[k] >= 0) {
+            const std::string v=setting_value(setting[k]);
             const int vw=font_.measure(v, 26, f), right=r.x + r.w - 30;
             font_.draw(c, right - 40 - vw, r.y + 15, v, 26, f ? c_text : c_dim, f);
             if(f) {

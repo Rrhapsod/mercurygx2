@@ -116,9 +116,10 @@ typedef struct {
  * context. Returns 1 when the line must stop on its second endcode. */
 static INLINE int mgx_quad_fetch(MgxQuad *q, int t)
 {
+   MGX_LANE_DECL(q->regs);
    int col = t;
    if(q->flip & 1) col = characterWidth - 1 - col; /* getpixel flips back */
-   if(getpixel(q->row, col, q->cmd, q->ram)) {
+   if(getpixel(q->row, col, q->cmd, q->ram, q->regs)) {
       q->transparent = 1;
       return --q->ec_count <= 0;
    }
@@ -128,6 +129,7 @@ static INLINE int mgx_quad_fetch(MgxQuad *q, int t)
 
 static INLINE void mgx_quad_plot(MgxQuad *q, int x, int y)
 {
+   MGX_LANE_DECL(q->regs);
    if(q->transparent) return;
    currentPixel = q->pix; currentPixelIsVisible = q->vis;
    if(vdp1pixelsize == 2) putpixel(x, y, q->regs, q->cmd, q->fb);
@@ -179,6 +181,8 @@ static INLINE int mgx_fast_fetch(MgxQuad *q, int t)
 
 static INLINE void mgx_fast_plot(MgxQuad *q, int x, int y)
 {
+   MGX_LANE_DECL(q->regs);
+   if(MGX_LANE_ROW_OUT(y)) return; /* the fast path runs without interlace: the row is y */
    if(q->transparent || (unsigned)x > (unsigned)q->cx1 || (unsigned)y > (unsigned)q->cy1) return;
    const int idx = y * vdp1width + x;
    if(idx < q->fbwords) q->fb16[idx] = (u16)q->pix;
@@ -188,6 +192,7 @@ static INLINE void mgx_fast_plot(MgxQuad *q, int x, int y)
 static INLINE __attribute__((always_inline)) void mgx_quad_line_t(MgxQuad *q, int x0, int y0, int x1, int y1, int t0, int t1,
                           const COLOR_PARAMS *c0, const COLOR_PARAMS *c1, const int fast)
 {
+   MGX_LANE_DECL(q->regs);
    const u16 mode = q->cmd->CMDPMOD;
    const int pcd = mode & 0x800, uce = mode & 0x400, ucm = mode & 0x200;
 #ifdef MERCURYGX2_VDP1_FIELD_SKIP
@@ -223,6 +228,17 @@ static INLINE __attribute__((always_inline)) void mgx_quad_line_t(MgxQuad *q, in
    const int adx = abs(dx), ady = abs(dy);
    const int len = adx > ady ? adx : ady;
    if(len > q->big_line) return;
+#ifdef MERCURYGX2_VDP1_LANES
+   /* A line whose rows (the AA pixel included) are all outside this lane's
+    * framebuffer rows draws nothing here: like the field skip above, nothing
+    * carries to the next line (texels, end codes and Gouraud start over). */
+   {
+      const int ya = y0 < y0 + dy ? y0 : y0 + dy, yb = y0 < y0 + dy ? y0 + dy : y0;
+      /* plotted rows are 11-bit (wy & 0x7FF): only when no row can wrap */
+      if(ya > -2047 && yb < 2046 &&
+         ((yb + 1) / vdp1interlace < mgx_lane->row0 || (ya - 1) / vdp1interlace >= mgx_lane->row1)) return;
+   }
+#endif
    const int xi = dx >= 0 ? 1 : -1, yi = dy >= 0 ? 1 : -1;
    MgxVTex tex;
    if(q->textured) {
@@ -235,7 +251,7 @@ static INLINE __attribute__((always_inline)) void mgx_quad_line_t(MgxQuad *q, in
       else (void)mgx_quad_fetch(q, tex.t);
    } else {
       /* Solid primitive: one fetch gives the color for the whole line. */
-      getpixel(0, 0, q->cmd, q->ram);
+      getpixel(0, 0, q->cmd, q->ram, q->regs);
       q->pix = currentPixel; q->vis = currentPixelIsVisible; q->transparent = 0;
    }
    int aax, aay;
@@ -307,6 +323,13 @@ static INLINE __attribute__((always_inline)) void mgx_hline_fast_t(MgxQuad *q, i
    const u16 mode = q->cmd->CMDPMOD;
    y &= 0x7FF; /* 11-bit row, as mgx_quad_line_t */
    if(y > q->cy1) return; /* every pixel clipped: nothing stored either way */
+#ifdef MERCURYGX2_VDP1_LANES
+   {  /* another lane's row: nothing of this line is stored here (texels and
+         end codes start over at each line) */
+      MGX_LANE_DECL(q->regs);
+      if(MGX_LANE_ROW_OUT(y)) return;
+   }
+#endif
    if(!(mode & 0x800)) {
       if((x0 > q->cx1 && x1 > q->cx1) || (x0 < 0 && x1 < 0)) return;
       if(x0 > q->cx1) { int k = x0; x0 = x1; x1 = k; k = t0; t0 = t1; t1 = k; }
@@ -417,6 +440,17 @@ static void mgx_exact_quad(int ax, int ay, int bx, int by, int cx, int cy, int d
                            u8 *ram, Vdp1 *regs, vdp1cmd_struct *cmd, u8 *fb)
 {
    MgxQuad q;
+   MGX_LANE_DECL(regs);
+#ifdef MERCURYGX2_VDP1_LANES
+   {  /* whole quad outside this lane's rows: its lines lie between the
+         vertices (+1 for the AA pixel); not when coordinates could wrap */
+      int lo = ay, hi = ay;
+      if(by < lo) lo = by; if(by > hi) hi = by;
+      if(cy < lo) lo = cy; if(cy > hi) hi = cy;
+      if(dy_ < lo) lo = dy_; if(dy_ > hi) hi = dy_;
+      if(lo > -2047 && hi < 2046 && ((hi + 1) / vdp1interlace < mgx_lane->row0 || (lo - 1) / vdp1interlace >= mgx_lane->row1)) return;
+   }
+#endif
    const int shape = cmd->CMDCTRL & 7;
    const unsigned w = ((cmd->CMDSIZE >> 8) & 0x3F) * 8, h = cmd->CMDSIZE & 0xFF;
    const unsigned cm = (cmd->CMDPMOD >> 3) & 7;

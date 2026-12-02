@@ -64,6 +64,12 @@ u32 FASTCALL Vdp1RamReadLong(u32 addr) {
 
 //////////////////////////////////////////////////////////////////////////////
 
+#ifdef MERCURYGX2_PROBE_PC_TRACE
+extern void mgx_probe_vdp1_write(u32 addr, unsigned size); /* probe builds: VDP1 RAM writes after a draw start */
+#define MGX_PROBE_V1W(a, n) mgx_probe_vdp1_write((a), (n))
+#else
+#define MGX_PROBE_V1W(a, n) ((void)0)
+#endif
 #ifdef MERCURYGX2_VDP1_ASYNC
 /* 1 KiB pages of VDP1 RAM written since the last draw snapshot. These three
  * handlers are the only writers (OPTIMIZED_DMA is excluded by VRAM_TRACK). */
@@ -75,6 +81,7 @@ u32 mercury_vdp1_dirty[16];
 void FASTCALL Vdp1RamWriteByte(u32 addr, u8 val) {
    addr &= 0x7FFFF;
    MGX_VDP1_DIRTY(addr);
+   MGX_PROBE_V1W(addr, 1);
    T1WriteByte(Vdp1Ram, addr, val);
 }
 
@@ -83,6 +90,7 @@ void FASTCALL Vdp1RamWriteByte(u32 addr, u8 val) {
 void FASTCALL Vdp1RamWriteWord(u32 addr, u16 val) {
    addr &= 0x7FFFF;
    MGX_VDP1_DIRTY(addr);
+   MGX_PROBE_V1W(addr, 2);
    T1WriteWord(Vdp1Ram, addr, val);
 }
 
@@ -91,6 +99,7 @@ void FASTCALL Vdp1RamWriteWord(u32 addr, u16 val) {
 void FASTCALL Vdp1RamWriteLong(u32 addr, u32 val) {
    addr &= 0x7FFFF;
    MGX_VDP1_DIRTY(addr);
+   MGX_PROBE_V1W(addr, 4);
    T1WriteLong(Vdp1Ram, addr, val);
 }
 
@@ -391,8 +400,17 @@ void FASTCALL Vdp1WriteByte(u32 addr, UNUSED u8 val) {
 
 //////////////////////////////////////////////////////////////////////////////
 
+#ifdef MERCURYGX2_VDP2_REGLOG
+extern unsigned long long mercury_saturn_frames(void);
+#endif
 void FASTCALL Vdp1WriteWord(u32 addr, u16 val) {
    addr &= 0xFF;
+#ifdef MERCURYGX2_VDP2_REGLOG
+   {  static long a = -2, b = -1; /* test-only: MGX_VDP2_REGLOG=a:b also logs VDP1 register writes */
+      if (a == -2) { const char *e = getenv("MGX_VDP2_REGLOG"); a = -1; if (e) sscanf(e, "%ld:%ld", &a, &b); }
+      { const long f = (long)mercury_saturn_frames(); if (f >= a && f <= b) fprintf(stderr, "V1W f=%ld a=%02x v=%04x\n", f, (unsigned)addr, (unsigned)val); }
+   }
+#endif
    switch(addr) {
       case 0x0:
          Vdp1Regs->TVMR = val;

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "ui/catalog.h"
+#ifdef MERCURYGX2_DISC_CHD
+#include "core/integration/disc_image.h"
+#endif
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
@@ -10,10 +13,16 @@
 namespace mercury::ui {
 
 namespace {
+/* 0.3.1: game images: .cue, .iso and .chd (DISC_CHD builds) */
 bool ends_with_cue(const char *name) {
     const size_t n=std::strlen(name);
-    return n > 4 && name[n - 4] == '.' && std::tolower(uint8_t(name[n - 3])) == 'c' &&
-           std::tolower(uint8_t(name[n - 2])) == 'u' && std::tolower(uint8_t(name[n - 1])) == 'e';
+    if(n < 5 || name[n - 4] != '.') return false;
+    char e[4]={char(std::tolower(uint8_t(name[n - 3]))), char(std::tolower(uint8_t(name[n - 2]))), char(std::tolower(uint8_t(name[n - 1]))), 0};
+    return !std::strcmp(e, "cue") || !std::strcmp(e, "iso")
+#ifdef MERCURYGX2_DISC_CHD
+        || !std::strcmp(e, "chd")
+#endif
+        ;
 }
 bool is_dir(const std::string &path, const dirent *e) {
 #ifdef DT_DIR
@@ -62,7 +71,37 @@ std::string clean_name(const std::string &name) {
     return tidy.empty() ? name : tidy;
 }
 
+namespace {
+bool ip_fields(const uint8_t *ip, std::string &product, std::string &areas) {
+    if(std::memcmp(ip, "SEGA SEGASATURN", 15)) return false;
+    product=clean(reinterpret_cast<const char *>(ip + 0x20), 10);
+    areas=clean(reinterpret_cast<const char *>(ip + 0x40), 10);
+    areas.erase(std::remove(areas.begin(), areas.end(), ' '), areas.end());
+    return true;
+}
+bool has_ext(const std::string &path, const char *ext) {
+    const size_t n=path.size(), m=std::strlen(ext);
+    if(n < m) return false;
+    for(size_t i=0;i < m;++i) if(std::tolower(uint8_t(path[n - m + i])) != ext[i]) return false;
+    return true;
+}
+}
+
 bool read_disc_header(const std::string &cue, std::string &product, std::string &areas) {
+    if(has_ext(cue, ".iso")) { /* 0.3.1: user data from the first byte */
+        FILE *b=std::fopen(cue.c_str(), "rb");
+        if(!b) return false;
+        uint8_t ip[256]{};
+        const bool ok=std::fread(ip, 1, sizeof(ip), b) == sizeof(ip);
+        std::fclose(b);
+        return ok && ip_fields(ip, product, areas);
+    }
+#ifdef MERCURYGX2_DISC_CHD
+    if(has_ext(cue, ".chd")) {
+        uint8_t ip[256]{};
+        return mgx_chd_ip(cue.c_str(), ip) && ip_fields(ip, product, areas);
+    }
+#endif
     FILE *f=std::fopen(cue.c_str(), "r");
     if(!f) return false;
     char line[600];
@@ -186,7 +225,7 @@ void Catalog::tick(unsigned budget) {
         if(!e) {closedir(dir_);dir_=nullptr;continue;}
         --budget;
         if(e->d_name[0] == '.') continue;
-        const std::string path=current_ + "/" + e->d_name;
+        const std::string path=current_ + (!current_.empty() && current_.back() == '/' ? "" : "/") + e->d_name;
         if(is_dir(path, e)) {
             if(pending_.size() < 256 && std::count(path.begin(), path.end(), '/') < 12) pending_.push_back(path);
         } else if(ends_with_cue(e->d_name) && games_.size() < 2000) {
@@ -206,7 +245,7 @@ std::vector<Folder> list_folders(const std::string &path, unsigned &cue_files) {
     if(!d) return out;
     while(const dirent *e=readdir(d)) {
         if(e->d_name[0] == '.') continue;
-        const std::string full=(path == "/" ? "" : path) + "/" + e->d_name;
+        const std::string full=path + (!path.empty() && path.back() == '/' ? "" : "/") + e->d_name;
         if(is_dir(full, e)) out.push_back(Folder{e->d_name, full});
         else if(ends_with_cue(e->d_name)) ++cue_files;
         if(out.size() >= 1000) break;

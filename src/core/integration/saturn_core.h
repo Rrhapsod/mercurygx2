@@ -65,6 +65,15 @@ void mercury_saturn_stop(void);
  * wrote to the backup RAM. flush returns 1 written, 0 nothing to do, -1 error. */
 void mercury_saturn_set_backup_path(const char *path);
 int mercury_saturn_flush_backup(void);
+#ifdef MERCURYGX2_PAUSE_DUMP
+/* 81: VDP1 registers, RAM and front framebuffer at a pause (diagnosis) */
+int mercury_saturn_dump_vdp1(const char *path);
+int mgx_vg_dump_last(const char *prefix); /* vdp2_gpu.cpp */
+#endif
+#ifdef MERCURYGX2_SCSP_TRACE
+/* 80: sound trace lines (scsp.c), called while the game is paused */
+void mgx_scsp_trace_dump(void (*out)(const char *line));
+#endif
 #ifdef MERCURYGX2_CPU_COST
 /* Same-process checkpoint: regs, RAMs and CD registers. No GPU readback.
  * Host endianness dependent; compare between passes on the same machine only. */

@@ -1249,8 +1249,16 @@ void Cs2SetCommandTiming(u8 cmd) {
 #ifdef MERCURYGX2_PROBE_PC_TRACE
 extern void mgx_probe_cs2(int after, u16 hirq, u16 cr1, u16 cr2, u16 cr3, u16 cr4);
 #endif
+#ifdef MERCURYGX2_SCSP_KEYLOG
+#include <stdio.h>
+extern unsigned long long mercury_saturn_frames(void);
+#endif
 void Cs2Execute(void) {
   u16 instruction = Cs2Area->reg.CR1 >> 8;
+#ifdef MERCURYGX2_SCSP_KEYLOG
+  if (instruction != 0) { static int on = -1; if (on < 0) on = getenv("MGX_CDCMD_LOG") != NULL;
+     if (on) fprintf(stderr, "CDCMD f=%llu %04x %04x %04x %04x\n", mercury_saturn_frames(), Cs2Area->reg.CR1, Cs2Area->reg.CR2, Cs2Area->reg.CR3, Cs2Area->reg.CR4); }
+#endif
 #ifdef MERCURYGX2_PROBE_PC_TRACE
   mgx_probe_cs2(0, Cs2Area->reg.HIRQ, Cs2Area->reg.CR1, Cs2Area->reg.CR2, Cs2Area->reg.CR3, Cs2Area->reg.CR4);
 #endif
@@ -1909,6 +1917,23 @@ void Cs2SeekDisc(void) {
 
      sdFAD = ((Cs2Area->reg.CR1 & 0x0F) << 16) | Cs2Area->reg.CR2;
     Cs2Area->status = CDB_STAT_PAUSE;
+#ifdef MERCURYGX2_CD_SEEK_FAD
+    /* MercuryGX2 77: the pickup moves to the FAD, in the track holding it.
+     * Upstream searched only the first 16 TOC entries for the track after
+     * the FAD: beyond track 16 the pickup stayed where it was (Die Hard
+     * Arcade resumes its CD music from track 18 with seek FAD + play
+     * "keep pickup": it then played the data track, silence). */
+    (void)i;
+    /* 0xFFFFFF (CR1 low byte 0xFF, CR2 0xFFFF) is "pause here": no move */
+    if ((((Cs2Area->reg.CR1 & 0xFF) << 16) | Cs2Area->reg.CR2) != 0xFFFFFF)
+    {
+       const u8 track = Cs2FADToTrack(sdFAD);
+       if (track >= 1 && track <= 99) {
+          Cs2SetupDefaultPlayStats(track, 1);
+          Cs2Area->FAD = sdFAD;
+       }
+    }
+#else
     for (i = 0; i < 16; i++){
        u32 tfad = Cs2Area->TOC[i] & 0x00FFFFFF;
        if (tfad >= sdFAD){
@@ -1917,6 +1942,7 @@ void Cs2SeekDisc(void) {
           break;
        }
     }
+#endif
        
   }
   else

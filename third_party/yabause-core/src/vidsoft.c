@@ -162,6 +162,9 @@ static int vdp1width;
 static int vdp1height;
 static int vdp1interlace;
 static int vdp1pixelsize;
+#ifdef MERCURYGX2_VDP1_LANES
+static void MercuryVdp1DrawOwner(u8 *ram, Vdp1 *regs, u8 *fb); /* after the lane type */
+#endif
 #ifdef MERCURYGX2_VDP1_ASYNC
 #if !defined(MERCURYGX2_PARALLEL_VIDEO) || (defined(MERCURYGX2_ACCELERATED) && !defined(MERCURYGX2_GPU_BATCHED))
 #error VDP1_ASYNC needs the video workers and a CPU-only VDP1 (no GX2 on the worker)
@@ -213,15 +216,29 @@ static void MercuryVdp1Snapshot(void) {
    }
 }
 static void MercuryVdp1EraseBody(Vdp1 *regs,u8 *back_framebuffer);
+#ifdef MERCURYGX2_VDP1_LANES
+static void MercuryVdp1LaneJob(void *lane);       /* after the lane type */
+static int MercuryVdp1LanesSetup(int split_ok);   /* lanes of this draw (1 or 2) */
+static void MercuryVdp1LanesJoined(void);
+static int mercury_vdp1_lane_count;
+#endif
 static void MercuryVdp1Job(void *unused) {
    (void)unused;
+#ifdef MERCURYGX2_VDP1_LANES
+   MercuryVdp1LaneJob((void *)0);
+#else
    if (mercury_vdp1_job.erase) MercuryVdp1EraseBody(&mercury_vdp1_job.regs,mercury_vdp1_job.target);
    Vdp1DrawCommands(mercury_vdp1_job.ram,&mercury_vdp1_job.regs,mercury_vdp1_job.target);
+#endif
 }
 static void MercuryVdp1Join(void) {
    if (!mercury_vdp1_job.pending) return;
    MGX_PROFILE_BEGIN(MGX_PERF_VDP1);
    mgx_async_join();
+#ifdef MERCURYGX2_VDP1_LANES
+   if (mercury_vdp1_lane_count == 2) mgx_async_join_slot(1);
+   MercuryVdp1LanesJoined();
+#endif
    mercury_vdp1_job.pending=0;
    MGX_PROFILE_END(MGX_PERF_VDP1);
 }
@@ -1757,8 +1774,16 @@ static void FASTCALL Vdp2DrawRotationFP(vdp2draw_struct *info, vdp2rotationparam
 /* Back and line screens drawn by the describe job with the geometry of
  * DrawStart's moment (before VBLANK-OUT's resolution update), as serially. */
 static int mercury_vg_bl_lines, mercury_vg_bl_width, mercury_vg_bl_pending;
-#define MGX_BL_LINES mercury_vg_bl_lines
+#if defined(MERCURYGX2_VG_SPLIT) && defined(MERCURYGX2_VDP2_GPU) && !defined(MERCURYGX2_VG_CHECK)
+/* 78: drawn for the GPU compositor, which reads the first pixel of each back
+   screen line (C_BACK): the rest of the line only matters to the CPU renderer */
+static int mercury_vg_bl_first;
+void TitanPutBackFirst(s32 y, u32 color, int width);
+#define MGX_BL_PUT(y,c) (mercury_vg_bl_first ? TitanPutBackFirst((y),(c),mercury_vg_bl_width) : TitanPutBackHLineW((y),(c),mercury_vg_bl_width))
+#else
 #define MGX_BL_PUT(y,c) TitanPutBackHLineW((y),(c),mercury_vg_bl_width)
+#endif
+#define MGX_BL_LINES mercury_vg_bl_lines
 #else
 #define MGX_BL_LINES vdp2height
 #define MGX_BL_PUT(y,c) TitanPutBackHLine((y),(c))
@@ -2439,7 +2464,11 @@ void VidsoftVdp1Thread(void* data)
       if (vidsoft_vdp1_thread_context.need_draw)
       {
          vidsoft_vdp1_thread_context.need_draw = 0;
+#ifdef MERCURYGX2_VDP1_LANES
+         MercuryVdp1DrawOwner(vidsoft_vdp1_thread_context.ram, &vidsoft_vdp1_thread_context.regs, vidsoft_vdp1_thread_context.back_framebuffer);
+#else
          Vdp1DrawCommands(vidsoft_vdp1_thread_context.ram, &vidsoft_vdp1_thread_context.regs, vidsoft_vdp1_thread_context.back_framebuffer);
+#endif
          memcpy(vdp1backframebuffer, vidsoft_vdp1_thread_context.back_framebuffer, 0x40000);
          vidsoft_vdp1_thread_context.draw_finished = 1;
       }
@@ -2750,8 +2779,14 @@ int VIDSoftIsFullscreen(void) {
 
 //////////////////////////////////////////////////////////////////////////////
 
+#ifdef MERCURYGX2_VDP1_DRAW_ON_SWAP
+extern int mercury_vdp1_swapped;
+#endif
 int VIDSoftVdp1Reset(void)
 {
+#ifdef MERCURYGX2_VDP1_DRAW_ON_SWAP
+   mercury_vdp1_swapped = 1;
+#endif
 #ifdef MERCURYGX2_VDP1_ASYNC
    MercuryVdp1Join();
    mercury_vdp1_job.ram_valid = 0;
@@ -2857,6 +2892,13 @@ void VIDSoftVdp1DrawStart()
       memcpy(&mercury_vdp1_job.regs, Vdp1Regs, sizeof(Vdp1));
       mercury_vdp1_job.target=vdp1backframebuffer;
       mercury_vdp1_job.pending=1;
+#ifdef MERCURYGX2_VDP1_LANES
+      /* two lanes when the second slot (core 0) exists: rows split */
+      if (MercuryVdp1LanesSetup(mgx_async_available_slot(1)) == 2) {
+         mgx_async_submit_slot(0, MercuryVdp1LaneJob, (void *)0);
+         mgx_async_submit_slot(1, MercuryVdp1LaneJob, (void *)1);
+      } else
+#endif
       mgx_async_submit(MercuryVdp1Job,NULL);
       /* Same register results as the real walk (end/abort, LOPR/COPR, EDSR,
        * clipping and local coordinates), from the same RAM. */
@@ -2885,7 +2927,11 @@ void VIDSoftVdp1DrawStart()
    else
    {
       VIDSoftVdp1DrawStartBody(Vdp1Regs, vdp1backframebuffer);
+#ifdef MERCURYGX2_VDP1_LANES
+      MercuryVdp1DrawOwner(Vdp1Ram, Vdp1Regs, vdp1backframebuffer);
+#else
       Vdp1DrawCommands(Vdp1Ram, Vdp1Regs, vdp1backframebuffer);
+#endif
    }
 }
 
@@ -2950,16 +2996,221 @@ typedef struct _COLOR_PARAMS
 	double r,g,b;
 } COLOR_PARAMS;
 
+typedef union _COLOR { // xbgr x555
+	struct {
+#ifdef WORDS_BIGENDIAN
+	u16 x:1;
+	u16 b:5;
+	u16 g:5;
+	u16 r:5;
+#else
+     u16 r:5;
+     u16 g:5;
+     u16 b:5;
+     u16 x:1;
+#endif
+	};
+	u16 value;
+} COLOR;
+
+#ifdef MERCURYGX2_VDP1_LANES
+/* MercuryGX2 76+: the VDP1 drawing can run as two lanes at once, each walking
+ * every command and writing only its framebuffer rows [row0, row1). The
+ * drawing state upstream kept in globals lives in the lane; the draw
+ * functions find it from their regs pointer (the lane's private register
+ * copy is its first member). Every drawing call goes through a lane. */
+typedef struct MercuryVdp1Lane {
+   Vdp1 regs;                 /* first member */
+   int row0, row1;
+   COLOR_PARAMS leftColumnColor;
+   int currentPixel, currentPixelIsVisible, characterWidth, characterHeight;
+   COLOR gouraudA, gouraudB, gouraudC, gouraudD;
+} MercuryVdp1Lane;
+#define MGX_LANE_OF(r) ((MercuryVdp1Lane *)(void *)(r))
+#define MGX_LANE_DECL(r) MercuryVdp1Lane *const mgx_lane = MGX_LANE_OF(r)
+#define MGX_LANE_ROW_OUT(row) ((row) < mgx_lane->row0 || (row) >= mgx_lane->row1)
+#define leftColumnColor (mgx_lane->leftColumnColor)
+#define currentPixel (mgx_lane->currentPixel)
+#define currentPixelIsVisible (mgx_lane->currentPixelIsVisible)
+#define characterWidth (mgx_lane->characterWidth)
+#define characterHeight (mgx_lane->characterHeight)
+#define gouraudA (mgx_lane->gouraudA)
+#define gouraudB (mgx_lane->gouraudB)
+#define gouraudC (mgx_lane->gouraudC)
+#define gouraudD (mgx_lane->gouraudD)
+#else
+#define MGX_LANE_DECL(r) (void)0
+#define MGX_LANE_ROW_OUT(row) 0
 COLOR_PARAMS leftColumnColor;
-
-
-
 int currentPixel;
 int currentPixelIsVisible;
 int characterWidth;
 int characterHeight;
+#endif
+#ifdef MERCURYGX2_VDP1_LANES
+static MercuryVdp1Lane mercury_vdp1_lane[3]; /* [2]: VDP1_LANES_VERIFY reference */
+#ifdef MERCURYGX2_VDP1_LANES_VERIFY
+/* Test-only: the framebuffer before a two-lane draw and the registers it
+   started from; after the join the owner draws the same list as one lane
+   on a copy and compares (log "VDP1 LANES VERIFY"). */
+static u8 mercury_vdp1_verify_before[0x40000], mercury_vdp1_verify_ref[0x40000];
+static Vdp1 mercury_vdp1_verify_regs;
+static int mercury_vdp1_verify_armed;
+unsigned long long mercury_vdp1_verify_draws, mercury_vdp1_verify_bad, mercury_vdp1_verify_bytes;
+#endif
+int mercury_vdp1_lanes = 1;              /* frontend/test switch: 0 = one lane */
+int mercury_vdp1_split = -1;             /* first row of lane 1 (adaptive; log) */
+unsigned long long mercury_vdp1_lane_draws[2]; /* log: draws with 1 / 2 lanes */
+static int MercuryVdp1Rows(void) { return vdp1height < 512 ? vdp1height : 512; }
+#if !defined(__WIIU__)
+/* PPC/host replays (no VDP1 worker): MGX_VDP1_LANES=<row> draws on the owner
+   as two lanes, one after the other, split at that row (exactness check) */
+static int MercuryVdp1TestSplit(void) { static int v = -2; if (v == -2) { const char *e = getenv("MGX_VDP1_LANES"); v = e ? atoi(e) : -1; } return v; }
+#else
+static int MercuryVdp1TestSplit(void) { return -1; }
+#endif
+static void MercuryVdp1LaneRows(MercuryVdp1Lane *l, int r0, int r1) { l->row0 = r0; l->row1 = r1; }
+/* 1 when the list, walked as Vdp1DrawCommands walks it, has a draw command
+ * in color mode 7 (invalid): it shows the texel left by earlier commands,
+ * which a lane that skipped their lines would not have. Such lists are drawn
+ * as one lane. */
+static int MercuryVdp1ListHasMode7(u8 *ram, u32 addr)
+{
+   u32 ret = 0xFFFFFFFF;
+   unsigned n = 0;
+   u16 c = T1ReadWord(ram, addr & 0x7FFFF);
+   while (!(c & 0x8000) && n < 2000) {
+      if (!(c & 0x4000) && (c & 0xF) < 8 && ((T1ReadWord(ram, (addr + 4) & 0x7FFFF) >> 3) & 7) == 7) return 1;
+      if ((c & 0xF) > 11 && !(c & 0x4000)) return 0; /* the walk aborts here */
+      switch ((c >> 12) & 3) {
+      case 0: addr += 0x20; break;
+      case 1: addr = T1ReadWord(ram, (addr + 2) & 0x7FFFF) * 8; break;
+      case 2: if (ret == 0xFFFFFFFF) ret = addr + 0x20; addr = T1ReadWord(ram, (addr + 2) & 0x7FFFF) * 8; break;
+      default: if (ret != 0xFFFFFFFF) { addr = ret; ret = 0xFFFFFFFF; } else addr += 0x20; break;
+      }
+      c = T1ReadWord(ram, addr & 0x7FFFF);
+      ++n;
+   }
+   return 0;
+}
+#ifdef MERCURYGX2_VDP1_ASYNC
+#ifdef MERCURYGX2_VDP2_ASYNC
+#error VDP1_LANES uses async slot 1, which VDP2_ASYNC also uses
+#endif
+/* The lanes of one draw (16- and, since 78, 8-bit pixels). */
+static int MercuryVdp1LanesSetup(int split_ok)
+{
+   const int rows = MercuryVdp1Rows();
+   int n = 1;
+   memcpy(&mercury_vdp1_lane[0].regs, &mercury_vdp1_job.regs, sizeof(Vdp1));
+   MercuryVdp1LaneRows(&mercury_vdp1_lane[0], 0, 1 << 20);
+   if (split_ok && mercury_vdp1_lanes && rows > 16 &&
+       !MercuryVdp1ListHasMode7(mercury_vdp1_job.ram, mercury_vdp1_job.regs.addr)) {
+      if (mercury_vdp1_split < 8 || mercury_vdp1_split > rows - 8) mercury_vdp1_split = rows / 2;
+      memcpy(&mercury_vdp1_lane[1].regs, &mercury_vdp1_job.regs, sizeof(Vdp1));
+      MercuryVdp1LaneRows(&mercury_vdp1_lane[0], 0, mercury_vdp1_split);
+      MercuryVdp1LaneRows(&mercury_vdp1_lane[1], mercury_vdp1_split, 1 << 20);
+      n = 2;
+   }
+   mercury_vdp1_lane_count = n;
+   ++mercury_vdp1_lane_draws[n - 1];
+#ifdef MERCURYGX2_VDP1_LANES_VERIFY
+   mercury_vdp1_verify_armed = n == 2;
+   if (n == 2) {
+      memcpy(mercury_vdp1_verify_before, mercury_vdp1_job.target, 0x40000);
+      memcpy(&mercury_vdp1_verify_regs, &mercury_vdp1_job.regs, sizeof(Vdp1));
+   }
+#endif
+   return n;
+}
+/* Erase rows [r0, r1) of the erase window (MercuryVdp1EraseBody's loops). */
+static void MercuryVdp1EraseRows(Vdp1 *regs, u8 *fb, int r0, int r1)
+{
+   int i, i2, w, h = (regs->EWRR & 0x1FF) + 1;
+   if (vdp1pixelsize != 2)
+   {  /* 78: 8-bit erase: its width (EWRR >> 9) * 16 is not clamped, so a
+         row's erase runs on into the next rows. Each lane writes the
+         positions that fall in its own rows; the union is the whole erase. */
+      const int W = vdp1width, x0 = (regs->EWLR >> 6) & 0x1F8, xw = (regs->EWRR >> 9) * 16;
+      const long lo = (long)r0 * W, hi = (long)r1 * W < 0x3FFFF ? (long)r1 * W : 0x3FFFF; /* erase writes pos < 0x3FFFF */
+      if (h > vdp1height) h = vdp1height;
+      for (i2 = regs->EWLR & 0x1FF; i2 < h; i2++)
+      {
+         long a = (long)i2 * W + x0, b = (long)i2 * W + xw;
+         if (a < lo) a = lo;
+         if (b > hi) b = hi;
+         if (a < b) memset(fb + a, regs->EWDR & 0xFF, (size_t)(b - a));
+      }
+      return;
+   }
+   if (h > vdp1height) h = vdp1height;
+   if (h > r1) h = r1;
+   w = ((regs->EWRR >> 6) & 0x3F8) + 8;
+   if (w > vdp1width) w = vdp1width;
+   i2 = regs->EWLR & 0x1FF;
+   if (i2 < r0) i2 = r0;
+   for (; i2 < h; i2++)
+      for (i = ((regs->EWLR >> 6) & 0x1F8); i < w; i++)
+         ((u16 *)fb)[(i2 * vdp1width) + i] = regs->EWDR;
+}
+static void MercuryVdp1LaneJob(void *lane)
+{
+   MercuryVdp1Lane *l = &mercury_vdp1_lane[(int)(intptr_t)lane];
+   if (mercury_vdp1_job.erase) {
+      if (mercury_vdp1_lane_count == 2) MercuryVdp1EraseRows(&l->regs, mercury_vdp1_job.target, l->row0, l->row1);
+      else MercuryVdp1EraseBody(&l->regs, mercury_vdp1_job.target);
+   }
+   Vdp1DrawCommands(mercury_vdp1_job.ram, &l->regs, mercury_vdp1_job.target);
+}
+/* Balance: move the split toward the lane that finished first (working time
+   of each slot's last job, barrier waits excluded). */
+static void MercuryVdp1LanesJoined(void)
+{
+#ifdef MERCURYGX2_VDP1_LANES_VERIFY
+   if (mercury_vdp1_verify_armed) {
+      MercuryVdp1Lane *l = &mercury_vdp1_lane[2];
+      unsigned k, bad = 0;
+      mercury_vdp1_verify_armed = 0;
+      memcpy(mercury_vdp1_verify_ref, mercury_vdp1_verify_before, 0x40000);
+      memcpy(&l->regs, &mercury_vdp1_verify_regs, sizeof(Vdp1));
+      MercuryVdp1LaneRows(l, 0, 1 << 20);
+      if (mercury_vdp1_job.erase) MercuryVdp1EraseBody(&l->regs, mercury_vdp1_verify_ref);
+      Vdp1DrawCommands(mercury_vdp1_job.ram, &l->regs, mercury_vdp1_verify_ref);
+      for (k = 0; k < 0x40000; ++k) bad += mercury_vdp1_verify_ref[k] != mercury_vdp1_job.target[k];
+      ++mercury_vdp1_verify_draws;
+      if (bad) { ++mercury_vdp1_verify_bad; mercury_vdp1_verify_bytes += bad; }
+   }
+#endif
+   if (mercury_vdp1_lane_count == 2) {
+      const unsigned a = mgx_async_last_us(0), b = mgx_async_last_us(1), rows = (unsigned)MercuryVdp1Rows();
+      const int step = rows / 32 > 1 ? (int)rows / 32 : 1;
+      if (a > b + b / 8 && mercury_vdp1_split > 8) mercury_vdp1_split -= step;
+      else if (b > a + a / 8 && mercury_vdp1_split < (int)rows - 8) mercury_vdp1_split += step;
+   }
+}
+#endif /* VDP1_ASYNC */
+/* Owner-side drawing (no worker): one lane over the live registers, or two
+   one after the other (test split). The walk's register results are kept. */
+static void MercuryVdp1DrawOwner(u8 *ram, Vdp1 *regs, u8 *fb)
+{
+   const int split = MercuryVdp1TestSplit();
+   MercuryVdp1Lane *l = &mercury_vdp1_lane[0];
+   const int two = split > 0 && !MercuryVdp1ListHasMode7(ram, regs->addr);
+   if (two) {
+      memcpy(&mercury_vdp1_lane[1].regs, regs, sizeof(Vdp1));
+      MercuryVdp1LaneRows(&mercury_vdp1_lane[1], split, 1 << 20);
+      Vdp1DrawCommands(ram, &mercury_vdp1_lane[1].regs, fb);
+      ++mercury_vdp1_lane_draws[1];
+   } else ++mercury_vdp1_lane_draws[0];
+   memcpy(&l->regs, regs, sizeof(Vdp1));
+   MercuryVdp1LaneRows(l, 0, two ? split : 1 << 20);
+   Vdp1DrawCommands(ram, &l->regs, fb);
+   memcpy(regs, &l->regs, sizeof(Vdp1));
+}
+#endif
 
-static int getpixel(int linenumber, int currentlineindex, vdp1cmd_struct *cmd, u8 * ram) {
+static int getpixel(int linenumber, int currentlineindex, vdp1cmd_struct *cmd, u8 * ram, Vdp1 *regs) {
+   MGX_LANE_DECL(regs);
 
 	u32 characterAddress;
 	u32 colorlut;
@@ -3168,9 +3419,11 @@ int IsClipped(int x, int y, Vdp1* regs, vdp1cmd_struct * cmd)
 #define MGX_STORE16(value) (*iPix=(value))
 #endif
 static void putpixel8(int x, int y, Vdp1 * regs, vdp1cmd_struct *cmd, u8 * back_framebuffer) {
+   MGX_LANE_DECL(regs);
 
     int y2 = y / vdp1interlace;
     u8 * iPix = &back_framebuffer[(y2 * vdp1width) + x];
+    if (MGX_LANE_ROW_OUT(y2)) return; /* another lane's row */
     int mesh = cmd->CMDPMOD & 0x0100;
     int SPD = ((cmd->CMDPMOD & 0x40) != 0);//show the actual color of transparent pixels if 1 (they won't be drawn transparent)
 
@@ -3203,6 +3456,7 @@ static void putpixel8(int x, int y, Vdp1 * regs, vdp1cmd_struct *cmd, u8 * back_
 }
 
 static void putpixel(int x, int y, Vdp1* regs, vdp1cmd_struct * cmd, u8 * back_framebuffer) {
+   MGX_LANE_DECL(regs);
 
 	u16* iPix;
 	int mesh = cmd->CMDPMOD & 0x0100;
@@ -3213,6 +3467,7 @@ static void putpixel(int x, int y, Vdp1* regs, vdp1cmd_struct * cmd, u8 * back_f
       return;
 
 	y /= vdp1interlace;
+   if (MGX_LANE_ROW_OUT(y)) return; /* another lane's row */
    iPix = &((u16 *)back_framebuffer)[(y * vdp1width) + x];
 
    if (iPix >= (u16*)(back_framebuffer + 0x40000))
@@ -3409,6 +3664,7 @@ typedef struct {
 
 static int DrawLineCallback(int x, int y, int i, void *data, Vdp1* regs, vdp1cmd_struct * cmd, u8* ram, u8* back_framebuffer)
 {
+   MGX_LANE_DECL(regs);
 	int currentStep;
 	DrawLineData *linedata = data;
 
@@ -3423,7 +3679,7 @@ static int DrawLineCallback(int x, int y, int i, void *data, Vdp1* regs, vdp1cmd
 #ifdef MERCURYGX2_FAST_SPRITES
    /* No double-to-int texture coordinate conversion for solid geometry. */
    if((cmd->CMDCTRL&7)>=4 && (cmd->CMDCTRL&7)<=6) {
-      getpixel(0,0,cmd,ram);
+      getpixel(0,0,cmd,ram,regs);
       if(vdp1pixelsize==2)putpixel(x,y,regs,cmd,back_framebuffer);
       else putpixel8(x,y,regs,cmd,back_framebuffer);
       return 0;
@@ -3431,7 +3687,7 @@ static int DrawLineCallback(int x, int y, int i, void *data, Vdp1* regs, vdp1cmd
 #endif
 
 	currentStep = (int)i * linedata->texturestep;
-	if (getpixel(linedata->linenumber, currentStep, cmd, ram)) {
+	if (getpixel(linedata->linenumber, currentStep, cmd, ram, regs)) {
 		if (currentStep != linedata->previousStep) {
 			linedata->previousStep = currentStep;
 			linedata->endcodesdetected ++;
@@ -3485,30 +3741,16 @@ static INLINE double interpolate(double start, double end, int numberofsteps) {
 	return stepvalue;
 }
 
-typedef union _COLOR { // xbgr x555
-	struct {
-#ifdef WORDS_BIGENDIAN
-	u16 x:1;
-	u16 b:5;
-	u16 g:5;
-	u16 r:5;
-#else
-     u16 r:5;
-     u16 g:5;
-     u16 b:5;
-     u16 x:1;
-#endif
-	};
-	u16 value;
-} COLOR;
-
+#ifndef MERCURYGX2_VDP1_LANES
 COLOR gouraudA;
 COLOR gouraudB;
 COLOR gouraudC;
 COLOR gouraudD;
+#endif
 
 static void gouraudTable(u8* ram, Vdp1* regs, vdp1cmd_struct * cmd)
 {
+   MGX_LANE_DECL(regs);
 	int gouraudTableAddress;
 
 
@@ -3587,6 +3829,7 @@ int mercury_vdp1_exact = 1; /* Saturn quad stepping; 0 = original Yabause path (
 #include "core/integration/vdp1_exact.inc"
 #endif
 static void drawQuad(s16 tl_x, s16 tl_y, s16 bl_x, s16 bl_y, s16 tr_x, s16 tr_y, s16 br_x, s16 br_y, u8 * ram, Vdp1* regs, vdp1cmd_struct * cmd, u8* back_framebuffer){
+   MGX_LANE_DECL(regs);
 #ifdef MERCURYGX2_FAST_SPRITES
    ++MercuryGeneralQuads;
 #endif
@@ -3723,6 +3966,7 @@ static void drawQuad(s16 tl_x, s16 tl_y, s16 bl_x, s16 bl_y, s16 tr_x, s16 tr_y,
 }
 
 void VIDSoftVdp1NormalSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
+   MGX_LANE_DECL(regs);
 
 	s16 topLeftx,topLefty,topRightx,topRighty,bottomRightx,bottomRighty,bottomLeftx,bottomLefty;
 	int spriteWidth;
@@ -3762,9 +4006,10 @@ void VIDSoftVdp1NormalSpriteDraw(u8 * ram, Vdp1 * regs, u8 * back_framebuffer) {
       for(row=0;row<spriteHeight;++row)
       {
          int endcodes=0;
+         if(MGX_LANE_ROW_OUT((topLefty+row)/vdp1interlace))continue; /* each row starts over (end codes) */
          for(col=0;col<spriteWidth;++col)
          {
-            if(getpixel(row,col,&cmd,ram)) {if(++endcodes==2)break;}
+            if(getpixel(row,col,&cmd,ram,regs)) {if(++endcodes==2)break;}
             else if(vdp1pixelsize==2)
                putpixel(topLeftx+col,topLefty+row,regs,&cmd,back_framebuffer);
             else putpixel8(topLeftx+col,topLefty+row,regs,&cmd,back_framebuffer);
@@ -3906,6 +4151,7 @@ void VIDSoftVdp1DistortedSpriteDraw(u8* ram, Vdp1*regs, u8 * back_framebuffer) {
 }
 
 static void gouraudLineSetup(double * redstep, double * greenstep, double * bluestep, int length, COLOR table1, COLOR table2, u8* ram, Vdp1* regs, vdp1cmd_struct * cmd, u8 * back_framebuffer) {
+   MGX_LANE_DECL(regs);
 
 	gouraudTable(ram ,regs, cmd);
 
@@ -3920,6 +4166,7 @@ static void gouraudLineSetup(double * redstep, double * greenstep, double * blue
 
 void VIDSoftVdp1PolylineDraw(u8* ram, Vdp1*regs, u8 * back_framebuffer)
 {
+   MGX_LANE_DECL(regs);
 	int X[4];
 	int Y[4];
 	double redstep = 0, greenstep = 0, bluestep = 0;
@@ -3956,6 +4203,7 @@ void VIDSoftVdp1PolylineDraw(u8* ram, Vdp1*regs, u8 * back_framebuffer)
 
 void VIDSoftVdp1LineDraw(u8* ram, Vdp1*regs, u8* back_framebuffer)
 {
+   MGX_LANE_DECL(regs);
 	int x1, y1, x2, y2;
 	double redstep = 0, greenstep = 0, bluestep = 0;
 	int length;
@@ -4757,18 +5005,51 @@ static unsigned long long vg_now(void) {struct timespec t;clock_gettime(CLOCK_MO
 #define VG_T(i, call) call
 #endif
 /* The layer functions describe the image instead of drawing it. */
-static void VgDescribeLayers(MgxVgPacket *pk)
+/* 78 (VG_SPLIT): the describe in parts. Begin (owner): the packet's layer
+ * kinds; part 0: sprites, NBG0, NBG1; part 1: NBG2, NBG3, RBG0 (each layer
+ * writes only its own header and rows, so the parts can run on two cores);
+ * end (owner, after both): rows, layer reuse, described. A part flushes what
+ * it wrote (VG_ASYNC). */
+static void VgFlushLayer(MgxVgPacket *pk, int L)
+{
+#ifdef MERCURYGX2_VG_ASYNC
+   const int rows = pk->desc[VG_HDR(L) + H_KIND] != VG_KIND_NONE ? (int)pk->desc[VG_HDR(L) + H_ROWS] : 0;
+   VG_FLUSH(pk->desc + VG_HDR(L), VG_HDR_WORDS * 4);
+   if (rows > 0) VG_FLUSH(pk->desc + VG_LINE(L, 0), (unsigned)rows * VG_LINE_WORDS * 4);
+#else
+   (void)pk; (void)L;
+#endif
+}
+static void VgDescribeBegin(MgxVgPacket *pk)
 {
    int L;
+   /* direct writes: mercury_vg_desc turns the layer functions into describes,
+      so it is set only inside the parts (the owner may still draw with the
+      CPU renderer before they run) */
+   for (L = 0; L < 6; ++L) pk->desc[VG_HDR(L) + H_KIND] = VG_KIND_NONE;
+   pk->desc[VG_HDR(TITAN_SPRITE) + H_SP_SWE] = (u32)((Vdp2Regs->SPCTL & 0x10) != 0);
+#ifdef MERCURYGX2_VG_ASYNC
+   VG_FLUSH(pk->desc, 8 * VG_HDR_WORDS * 4);
+#endif
+}
+static void VgDescribePart(MgxVgPacket *pk, int part)
+{
    mercury_vg_desc = pk->desc;
-   for (L = 0; L < 6; ++L) VgW(VG_HDR(L) + H_KIND, VG_KIND_NONE);
-   VgWs(VG_HDR(TITAN_SPRITE) + H_SP_SWE, (Vdp2Regs->SPCTL & 0x10) != 0);
-   VG_T(2, VidsoftDrawSprite(Vdp2Regs, sprite_window_mask, vdp1frontframebuffer, Vdp2Ram, MGX_ROWS_VDP1REGS, Vdp2Lines, Vdp2ColorRam));
-   VG_T(3, Vdp2DrawNBG0(Vdp2Lines, Vdp2Regs, Vdp2Ram, Vdp2ColorRam, MGX_ROWS_CELLS));
-   VG_T(4, Vdp2DrawNBG1(Vdp2Lines, Vdp2Regs, Vdp2Ram, Vdp2ColorRam, MGX_ROWS_CELLS));
-   VG_T(5, Vdp2DrawNBG2(Vdp2Lines, Vdp2Regs, Vdp2Ram, Vdp2ColorRam, MGX_ROWS_CELLS));
-   VG_T(6, Vdp2DrawNBG3(Vdp2Lines, Vdp2Regs, Vdp2Ram, Vdp2ColorRam, MGX_ROWS_CELLS));
-   VG_T(7, Vdp2DrawRBG0(Vdp2Lines, Vdp2Regs, Vdp2Ram, Vdp2ColorRam, MGX_ROWS_CELLS));
+   if (part == 0) {
+      VG_T(2, VidsoftDrawSprite(Vdp2Regs, sprite_window_mask, vdp1frontframebuffer, Vdp2Ram, MGX_ROWS_VDP1REGS, Vdp2Lines, Vdp2ColorRam));
+      VG_T(3, Vdp2DrawNBG0(Vdp2Lines, Vdp2Regs, Vdp2Ram, Vdp2ColorRam, MGX_ROWS_CELLS));
+      VG_T(4, Vdp2DrawNBG1(Vdp2Lines, Vdp2Regs, Vdp2Ram, Vdp2ColorRam, MGX_ROWS_CELLS));
+      VgFlushLayer(pk, TITAN_SPRITE); VgFlushLayer(pk, TITAN_NBG0); VgFlushLayer(pk, TITAN_NBG1);
+   } else {
+      VG_T(5, Vdp2DrawNBG2(Vdp2Lines, Vdp2Regs, Vdp2Ram, Vdp2ColorRam, MGX_ROWS_CELLS));
+      VG_T(6, Vdp2DrawNBG3(Vdp2Lines, Vdp2Regs, Vdp2Ram, Vdp2ColorRam, MGX_ROWS_CELLS));
+      VG_T(7, Vdp2DrawRBG0(Vdp2Lines, Vdp2Regs, Vdp2Ram, Vdp2ColorRam, MGX_ROWS_CELLS));
+      VgFlushLayer(pk, TITAN_NBG2); VgFlushLayer(pk, TITAN_NBG3); VgFlushLayer(pk, TITAN_RBG0);
+   }
+}
+static void VgDescribeEnd(MgxVgPacket *pk)
+{
+   int L;
    mercury_vg_desc = NULL;
    for (L = 0; L < 6; ++L) pk->desc_rows[L] = pk->desc[VG_HDR(L) + H_KIND] != VG_KIND_NONE ? (int)pk->desc[VG_HDR(L) + H_ROWS] : 0;
    pk->width = vdp2width;
@@ -4777,11 +5058,13 @@ static void VgDescribeLayers(MgxVgPacket *pk)
    pk->mask_clear = (Vdp2Regs->SPCTL & 0x10) != 0;
    VgLayerBases(pk);
    pk->described = 1;
-#ifdef MERCURYGX2_VG_ASYNC
-   VG_FLUSH(pk->desc, 8 * VG_HDR_WORDS * 4);
-   for (L = 0; L < 6; ++L)
-      if (pk->desc_rows[L] > 0) VG_FLUSH(pk->desc + VG_LINE(L, 0), (unsigned)pk->desc_rows[L] * VG_LINE_WORDS * 4);
-#endif
+}
+static void VgDescribeLayers(MgxVgPacket *pk)
+{
+   VgDescribeBegin(pk);
+   VgDescribePart(pk, 0);
+   VgDescribePart(pk, 1);
+   VgDescribeEnd(pk);
 }
 #ifdef MERCURYGX2_VG_ASYNC
 static void VgBackLine(void)
@@ -4794,6 +5077,31 @@ static void VgBackLine(void)
 unsigned long long mercury_vg_async_jobs, mercury_vg_async_sync; /* log only */
 extern int mgx_vg_pick_slot(void) __attribute__((weak)); /* video_workers.cpp (VG_CORE0) */
 static unsigned mercury_vg_slot = 2;
+#ifdef MERCURYGX2_VG_SPLIT
+static MgxVgPacket *mercury_vg_split_pk;
+#endif
+#ifdef MERCURYGX2_VG_SPLIT
+/* 78: part 0 (with the back/line screens and the VDP1 framebuffer copy) on
+   slot 2 (core 0), part 1 on slot 3 (core 2); the owner ends the describe
+   after joining both (MercuryVgJoin). */
+static void MercuryVgJob(void *context)
+{
+   MgxVgPacket *pk = (MgxVgPacket *)context;
+#if defined(MERCURYGX2_VDP2_GPU) && !defined(MERCURYGX2_VG_CHECK)
+   mercury_vg_bl_first = 1;
+   VgBackLine();
+   mercury_vg_bl_first = 0;
+#else
+   VgBackLine();
+#endif
+   VgSnapshotFb(pk);
+   VgDescribePart(pk, 0);
+}
+static void MercuryVgJobB(void *context)
+{
+   VgDescribePart((MgxVgPacket *)context, 1);
+}
+#else
 static void MercuryVgJob(void *context)
 {
    MgxVgPacket *pk = (MgxVgPacket *)context;
@@ -4801,6 +5109,7 @@ static void MercuryVgJob(void *context)
    VgSnapshotFb(pk);
    VgDescribeLayers(pk);
 }
+#endif
 static void MercuryVgSnapshot(void)
 {
    unsigned k;
@@ -4829,7 +5138,13 @@ static void MercuryVgJoin(void)
 {
    if (mercury_vg_pending) {
       MGX_PROFILE_BEGIN(MGX_PERF_VG_WAIT);
+#ifdef MERCURYGX2_VG_SPLIT
+      mgx_async_join_slot(2);
+      mgx_async_join_slot(3);
+      VgDescribeEnd(mercury_vg_split_pk);
+#else
       mgx_async_join_slot(mercury_vg_slot);
+#endif
       mercury_vg_snap_on = 0;
       mercury_vg_pending = 0;
       MGX_PROFILE_END(MGX_PERF_VG_WAIT);
@@ -4869,8 +5184,15 @@ static void VgDescribe(void)
       MGX_PROFILE_END(MGX_PERF_VG_SNAPSHOT);
       /* 76: slot 2 (the sound core) or slot 3 (behind VDP1 on core 2), picked
          from the VDP1 load; only where the job runs changes */
+#ifdef MERCURYGX2_VG_SPLIT
+      mercury_vg_split_pk = pk;
+      VgDescribeBegin(pk);
+      mgx_async_submit_slot(2, MercuryVgJob, pk);
+      mgx_async_submit_slot(3, MercuryVgJobB, pk); /* runs here if slot 3 is missing */
+#else
       mercury_vg_slot = mgx_vg_pick_slot ? mgx_vg_pick_slot() : 2;
       mgx_async_submit_slot(mercury_vg_slot, MercuryVgJob, pk);
+#endif
       return;
    }
    ++mercury_vg_async_sync;
@@ -5689,18 +6011,31 @@ void VIDSoftVdp2SetResolution(u16 TVMD)
 
 //////////////////////////////////////////////////////////////////////////////
 
+#ifdef MERCURYGX2_VDP1_DRAW_ON_SWAP
+int mercury_vdp1_swapped = 1; /* a frame change happened since the last automatic draw (vdp2.c) */
+#endif
 void VIDSoftVdp1SwapFrameBuffer(void)
 {
 #ifdef MERCURYGX2_ACCELERATED
    MercuryGpuVdp1Flush();
 #endif
-#ifdef MERCURYGX2_VDP1_ASYNC
+#if defined(MERCURYGX2_VDP1_ASYNC) && !defined(MERCURYGX2_VDP1_SWAP_JOIN)
    MercuryVdp1Join();
 #endif
 
    if (((Vdp1Regs->FBCR & 2) == 0) || Vdp1External.manualchange)
    {
 		u8 *temp;
+#if defined(MERCURYGX2_VDP1_ASYNC) && defined(MERCURYGX2_VDP1_SWAP_JOIN)
+      /* 81: the draw in flight ends before the buffers change, and only
+       * then. A VBLANK without a frame change (manual change not requested:
+       * games that draw every other frame, NiGHTS into Dreams) leaves it
+       * running on the back buffer, which nothing reads before the change
+       * (CPU framebuffer accesses and the next draw join it themselves).
+       * Before, every VBLANK waited for it: such a draw had one frame, not
+       * two. */
+      MercuryVdp1Join();
+#endif
       if (vidsoft_vdp1_thread_enabled)
       {
          VidsoftWaitForVdp1Thread();
@@ -5710,6 +6045,9 @@ void VIDSoftVdp1SwapFrameBuffer(void)
       vdp1frontframebuffer = vdp1backframebuffer;
       vdp1backframebuffer = temp;
       Vdp1External.manualchange = 0;
+#ifdef MERCURYGX2_VDP1_DRAW_ON_SWAP
+      mercury_vdp1_swapped = 1;
+#endif
    }
 }
 

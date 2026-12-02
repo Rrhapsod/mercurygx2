@@ -12,6 +12,15 @@ bool storage_checkpoint();
 void storage_log_batch(bool enabled);
 #endif
 void storage_shutdown();
+#ifdef MERCURYGX2_USB_FAT
+/* 0.3.1 (candidate 83): one FAT32 USB drive, read through libfat + libmocha
+ * (the Mocha service of Aroma), mounted as "usb:". Games only: saves, covers
+ * and settings stay on the SD card. Returns the root ("usb:/") or nullptr. */
+const char *storage_usb_mount();
+const char *storage_usb_status();
+// After the disc image is closed; nothing is written to the drive.
+void storage_usb_unmount();
+#endif
 #ifdef MERCURYGX2_LOG_WORKER
 /* Watchdog of the log writer thread: the main loop bumps watch_beat_count
  * every iteration (watch_running while the emulation runs); watch_info, when

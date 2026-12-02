@@ -135,20 +135,27 @@ int mercury_saturn_flush_backup(void)
 
 void mercury_saturn_stop(void)
 {
+    /* 78: each step leaves a durable checkpoint (HOME -> Close during a game
+       froze before any later log line in physical 77) */
+    MGX_BOOT_CHECKPOINT("core.stop.begin", active);
     MGX_MEMORY_STOP();
     if (active) {
         PerPortReset();
         if (mercury_saturn_flush_backup() < 0) YuiErrorMsg("Backup RAM save failed");
+        MGX_BOOT_CHECKPOINT("core.stop.backup", 0);
         bupfilename = NULL; /* saved above (atomically); DeInit must not rewrite it */
         YabauseDeInit();
         active = 0;
+        MGX_BOOT_CHECKPOINT("core.stop.deinit", 0);
     }
     external_bios = NULL;
 #ifdef MERCURYGX2_ACCELERATED
     mgx_vdp_gpu_shutdown();
+    MGX_BOOT_CHECKPOINT("core.stop.gpu", 0);
 #endif
 #ifdef MERCURYGX2_PARALLEL_VIDEO
     mgx_video_workers_shutdown();
+    MGX_BOOT_CHECKPOINT("core.stop.workers", 0);
 #endif
 }
 
@@ -437,5 +444,34 @@ uint64_t mercury_saturn_checkpoint(void) {
     const uint32_t cd[]={Cs2Area->status,Cs2Area->FAD,Cs2Area->reg.CR1,Cs2Area->reg.CR2,
         Cs2Area->reg.CR3,Cs2Area->reg.CR4,Cs2Area->reg.HIRQ,Cs2Area->satauth,Cs2Area->blockfreespace};
     return checkpoint_bytes(h,cd,sizeof(cd));
+}
+#endif
+
+#ifdef MERCURYGX2_PAUSE_DUMP
+/* 81: VDP1 state at a pause (diagnosis): "VDP1PAUS", the 22 register words
+ * of the VDP1 replay format, VDP1 RAM (512 KiB) and the front framebuffer
+ * (256 KiB), Saturn byte order. The draw in flight is joined first. */
+extern u8 *vdp1frontframebuffer;
+extern void VIDSoftVdp1ReadFrameBuffer(u32 type, u32 addr, void *out);
+int mercury_saturn_dump_vdp1(const char *path)
+{
+    FILE *f;
+    u32 k;
+    if (!active || !Vdp1Regs || !Vdp1Ram || !vdp1frontframebuffer) return 0;
+    VIDSoftVdp1ReadFrameBuffer(0, 0, &k); /* joins a draw in flight (CPU framebuffer access path) */
+    f = fopen(path, "wb");
+    if (!f) return 0;
+    fwrite("VDP1PAUS", 1, 8, f);
+    {
+        const u32 r[22] = {Vdp1Regs->TVMR, Vdp1Regs->FBCR, Vdp1Regs->PTMR, Vdp1Regs->EWDR, Vdp1Regs->EWLR, Vdp1Regs->EWRR,
+            Vdp1Regs->ENDR, Vdp1Regs->EDSR, Vdp1Regs->LOPR, Vdp1Regs->COPR, Vdp1Regs->MODR, Vdp1Regs->addr,
+            (u32)Vdp1Regs->localX, (u32)Vdp1Regs->localY, (u32)Vdp1Regs->systemclipX1, (u32)Vdp1Regs->systemclipY1,
+            (u32)Vdp1Regs->systemclipX2, (u32)Vdp1Regs->systemclipY2, (u32)Vdp1Regs->userclipX1, (u32)Vdp1Regs->userclipY1,
+            (u32)Vdp1Regs->userclipX2, (u32)Vdp1Regs->userclipY2};
+        for (k = 0; k < 22; ++k) { const u8 b[4] = {(u8)(r[k] >> 24), (u8)(r[k] >> 16), (u8)(r[k] >> 8), (u8)r[k]}; fwrite(b, 1, 4, f); }
+    }
+    for (k = 0; k < 0x80000; ++k) fputc(T1ReadByte(Vdp1Ram, k), f);
+    for (k = 0; k < 0x40000; ++k) fputc(T1ReadByte(vdp1frontframebuffer, k), f);
+    return fclose(f) == 0;
 }
 #endif

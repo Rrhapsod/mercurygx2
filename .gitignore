@@ -32,6 +32,8 @@
 !/third_party/yabause-core/
 !/third_party/mbedtls/
 !/third_party/stb/
+!/third_party/libretro-common/
+!/third_party/usb-libraries/
 !/third_party/cacert/
 !/third_party/sdl-gx2-shader/
 
@@ -117,6 +119,8 @@
 !/src/platform/wiiu/boot_checkpoint.cpp
 !/src/platform/wiiu/compose_spans.h
 !/src/platform/wiiu/core_load.cpp
+!/src/platform/wiiu/pc_sampler.cpp
+!/src/platform/wiiu/pc_sampler.h
 !/src/platform/wiiu/core_load.h
 !/src/platform/wiiu/gx2_join.h
 !/src/platform/wiiu/gx2_presenter.cpp

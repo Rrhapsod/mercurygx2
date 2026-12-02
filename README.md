@@ -8,7 +8,7 @@ background layers are drawn by the Wii U GPU, and the emulator spreads its
 work over all three CPU cores: the SH-2 CPUs on one, sound (SCSP + 68000) on
 another, video preparation on the third.
 
-> **Status: early, experimental (v0.3.0).** Many games run at full speed on a
+> **Status: early, experimental (v0.4.0).** Many games run at full speed on a
 > real Wii U, others are still slow or show glitches. See
 > [Game status](#game-status) and [Known issues](#known-issues).
 
@@ -16,7 +16,9 @@ another, video preparation on the third.
 
 - A Wii U with the [Aroma](https://aroma.foryour.cafe/) environment.
 - Your own Saturn BIOS files. MercuryGX2 does not include any BIOS or games.
-- Your games as `.cue` + `.bin` disc images (one data track `BINARY` 2352).
+- Your games as `.cue` + `.bin` disc images (`BINARY` tracks: MODE1/2352,
+  MODE2/2352, AUDIO, MODE1/2048), `.chd` (chdman CD images) or `.iso` (one
+  data track; no CD music).
 
 ## Installing
 
@@ -35,6 +37,10 @@ another, video preparation on the third.
    regions the disc accepts and the BIOS files you have.
 3. Put your games anywhere on the SD card, for example
    `sd:/mercurygx2/games/<game>/<game>.cue`. Subfolders are searched.
+   Games can also be on a FAT32 USB drive (connected before starting
+   MercuryGX2, MBR or no partition table, 512-byte sectors): choose
+   **USB drive** in the games folder screen. Saves, covers and settings stay
+   on the SD card.
 4. Start MercuryGX2 from the Wii U menu. On the first run it asks for the
    games folder; you can change it later in **Settings**.
 
@@ -60,12 +66,14 @@ works in the menus.
   screen you choose; the other one stays dark.
 - **BIOS region**: Automatic (from the file name and the disc), Japan, North
   America or Europe.
+- **Picture shape**: 4:3 (the Saturn's) or 16:9 (the picture stretched over
+  the whole screen). Also in the pause screen.
 - **Frameskip**: Off, up to 1 frame, up to 2 frames.
 - **FPS counter** (off by default): frames per second in the top-left corner
   of the game picture.
 - **Touch screen** (on by default): Off ignores the GamePad touch screen
   during games, so an accidental touch does not pause.
-- **Games folder**.
+- **Games folder**: on the SD card or a FAT32 USB drive.
 - **Game covers**: download the missing covers.
 - **Clean names** (on by default): shows *Sega Rally (USA)* as *Sega Rally*;
   disc numbers such as *(Disc 2)* stay.
@@ -105,18 +113,20 @@ Tested on a real Wii U (no frameskip):
 | Magical Night Dreams: Cotton Boomerang | Good; some high-resolution screens slower |
 | Dezaemon 2 | Full speed |
 | Layer Section | Full speed |
-| Marvel Super Heroes vs. Street Fighter (4 MiB cart) | Good; occasional sprite glitches, see Known issues |
+| Marvel Super Heroes vs. Street Fighter (4 MiB cart) | Playable; fights around 40-45 fps |
 | Radiant Silvergun | Good; some intro scenes slower |
 | Sonic Jam | Good |
 | Guardian Heroes | Full speed |
 | Resident Evil | Full speed |
-| Rayman | Good; some sound effects missing (coins) |
+| Rayman | Full speed |
 | Saturn Bomberman | Full speed |
-| Panzer Dragoon II Zwei | Good; menu at 30 fps, 3D scenes a little below full speed |
+| Panzer Dragoon II Zwei | Good; 3D scenes a little below full speed |
 | Panzer Dragoon | Good; a little below full speed in 3D |
 | Sega Rally Championship | Playable; below full speed in races |
-| NiGHTS into Dreams... | Playable; slow (around 40 fps) |
-| Daytona USA: Championship Circuit Edition | Slow: menu at 30 fps, races around 40 fps |
+| NiGHTS into Dreams... | Playable; around 47 fps |
+| Daytona USA: Championship Circuit Edition | Good; races around 57 fps |
+| Die Hard Arcade | Playable; around 50 fps |
+| Fighters Megamix | Playable; fights around 45-55 fps |
 
 Other games are untested. Reports are welcome: turn on the diagnostic log,
 play until the problem shows, and attach `logs/diagnostic.log`.
@@ -126,26 +136,28 @@ a second player.
 
 ## Known issues
 
-- **Marvel Super Heroes vs. Street Fighter:** occasional missing sprite
-  pieces and, after long sessions, a crash ("Seta error 5"). The SCU DSP
-  writes past its usual output and overwrites the game's VDP1 command queue
-  pointer; the cause is still being investigated.
-- **3D games (Daytona USA, Sega Rally, Panzer Dragoon):** the VDP1 drawing on
-  the third CPU core is the limit; below full speed the game itself runs
+- **Marvel Super Heroes vs. Street Fighter:** fights run at about 40-45 fps
+  (the emulated main SH-2 and the SCU DSP fill one Wii U core); a missing
+  sprite piece can show for a moment when the partner attacks.
+- **3D games (Sega Rally, Panzer Dragoon, NiGHTS):** the emulated SH-2 CPUs
+  or the VDP1 drawing are the limit; below full speed the game itself runs
   slower (no frame skipping by default).
-- **Daytona USA and Panzer Dragoon II menus:** 30 fps (four high-resolution
-  background layers on the GPU).
-- **NiGHTS into Dreams...:** limited by the two emulated SH-2 CPUs.
-- **Rayman:** the coin pickup sound is not heard.
+- **`.iso` images** have no CD music: games that wait for their music can
+  stop (Rayman stays on its first logo). Use `.cue` + `.bin` or `.chd`.
+- **16:9** stretches the 4:3 picture; Saturn games have no wider view.
+- **USB drive:** FAT32 only, connected before starting MercuryGX2; needs
+  Aroma's Mocha (part of Aroma).
 - **Sega Rally dust / Daytona scenery:** drawn as on the Saturn (mesh dots;
   original draw distance), not bugs.
 
 ## Building
 
 You need devkitPro with devkitPPC, wut (built with wut 1.9.1) and
-wuhbtool, Python 3, and the CafeGLSL shader compiler with the two patches in
+wuhbtool, Python 3, the CafeGLSL shader compiler with the two patches in
 `tools/cafeglsl` (see its README), which turns the VDP2 shaders into Wii U
-GPU programs.
+GPU programs, and libfat and libmocha for the USB drive, built from the
+sources and patches listed in `third_party/usb-libraries` and installed in
+`$WUT_ROOT/usr` (`lib/libfat.a`, `lib/libmocha.a` and their headers).
 
 ```sh
 export DEVKITPRO=/opt/devkitpro
@@ -168,6 +180,9 @@ MercuryGX2 is free software under the GNU General Public License version 2
   implementation; no code or artwork was copied.
 - **stb_truetype** and **stb_image** by Sean Barrett (public domain / MIT).
 - **Mbed TLS** and Mozilla's root certificates, for the cover and update downloads.
+- The **libretro-common** CHD reader (RetroArch team, MIT), for `.chd` images.
+- **libfat** (Michael Chisholm, Wii U fork by the wiiu-env team) and
+  **libmocha** (wiiu-env, LGPL-3.0), for the USB drive.
 - Covers from the **libretro-thumbnails** project.
 - The menu text uses the Wii U's own system font; no font is shipped.
 - wut and devkitPro.

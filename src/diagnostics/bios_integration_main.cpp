@@ -31,6 +31,13 @@ extern "C" uint64_t mgx_vdp2_reject[13]; /* vdp_band_scroll.inc */
 #endif
 #ifdef MERCURYGX2_VDP1_DIRTY
 extern "C" uint64_t mercury_vdp1_copied_kib; /* vidsoft.c */
+#ifdef MERCURYGX2_VDP1_LANES
+extern "C" unsigned long long mercury_vdp1_lane_draws[2]; /* vidsoft.c */
+extern "C" int mercury_vdp1_split;
+#ifdef MERCURYGX2_VDP1_LANES_VERIFY
+extern "C" unsigned long long mercury_vdp1_verify_draws,mercury_vdp1_verify_bad,mercury_vdp1_verify_bytes;
+#endif
+#endif
 #endif
 #ifdef MERCURYGX2_VDP2_ASYNC
 extern "C" uint64_t mercury_vdp2_copied_kib; /* vidsoft.c */
@@ -89,6 +96,9 @@ extern "C" int mercury_sound_core;
 #include "platform/wiiu/input.h"
 #include "platform/wiiu/storage.h"
 #include "platform/wiiu/video.h"
+#ifdef MERCURYGX2_SETA_WAITS
+extern "C" unsigned long long mgx_seta_wait_cycles[2];
+#endif
 #ifdef MERCURYGX2_VDP2_GPU
 #include "platform/wiiu/vdp2_gpu.h"
 #endif
@@ -115,6 +125,9 @@ extern "C" unsigned long long mercury_vg_async_jobs,mercury_vg_async_sync,mercur
 #ifdef MERCURYGX2_CORE_LOAD
 #include "platform/wiiu/core_load.h"
 #include <coreinit/core.h>
+#endif
+#ifdef MERCURYGX2_PC_SAMPLE
+#include "platform/wiiu/pc_sampler.h"
 #endif
 #include <cstdio>
 #ifdef MERCURYGX2_AUTOTEST
@@ -155,6 +168,7 @@ struct AutoTest {
     bool active=false,started=false,finished=false;
     char disc[512]{};unsigned region=1,ram=0,frameskip=0,start_every=180,frames=3600,shots[32]{},shot_count=0;
     int alt_bit=-1,async=-1,interp=0,f12=0,pipeline=-1;bool ram_auto=false;
+    bool exit_running=false; /* 78: at the end, leave the app with the game still running (HOME -> Close path) */
     /* 71, menu builds: menu=1 drives the menu instead of booting directly:
        menu_keys=L:KEY,... presses KEY on main-loop iteration L (A B X Y UP
        DOWN LEFT RIGHT PLUS MINUS L R PAUSE=L3+R3), menu_shots=L,... captures
@@ -178,6 +192,7 @@ void autotest_load() {
         else if(!std::strcmp(line,"start_every"))autotest.start_every=unsigned(std::atoi(v));
         else if(!std::strcmp(line,"alt_bit"))autotest.alt_bit=std::atoi(v);
         else if(!std::strcmp(line,"frames"))autotest.frames=unsigned(std::atoi(v));
+        else if(!std::strcmp(line,"exit_running"))autotest.exit_running=std::atoi(v)!=0;
 #ifdef MERCURYGX2_VDP2_GPU
         else if(!std::strcmp(line,"vgdebug"))mgx_vg_debug=std::atoi(v);
         else if(!std::strcmp(line,"vgforce"))mgx_vg_force=std::atoi(v);
@@ -510,6 +525,10 @@ void profile_report(bool force) {
     {uint64_t v[2]={};mgx_seta_ldc_irq_stats(v);
      WHBLogPrintf("SETA LDC IRQ master=%llu slave=%llu",n(v[0]),n(v[1]));}
 #endif
+#ifdef MERCURYGX2_SETA_WAITS
+    {/* 80: device wait states charged (cumulative) */
+     WHBLogPrintf("SETA WAITS master=%llu slave=%llu",n(mgx_seta_wait_cycles[0]),n(mgx_seta_wait_cycles[1]));}
+#endif
 #ifdef MERCURYGX2_VRAM_TRACK
     {uint64_t v[5]={};mgx_vram_track_stats(v);
      WHBLogPrintf("VRAM TRACK enabled=%u passes=%llu pages=%llu audits=%llu missed=%llu",unsigned(v[0]),n(v[1]),n(v[2]),n(v[3]),n(v[4]));}
@@ -529,6 +548,16 @@ void profile_report(bool force) {
      WHBLogPrintf("VDP1 ASYNC jobs=%llu waited=%llu core=%u",n(st.jobs),n(st.waited),st.core);
 #ifdef MERCURYGX2_VDP1_DIRTY
      WHBLogPrintf("VDP1 SNAPSHOT copied_kib=%llu",n(mercury_vdp1_copied_kib));
+#ifdef MERCURYGX2_VDP1_LANES
+     {   /* 77: VDP1 drawn as two lanes (rows split between core 2 and core 0) */
+         MgxAsyncStats l1{};mgx_async_stats_slot(1,&l1);
+         WHBLogPrintf("VDP1 LANES one=%llu two=%llu split_row=%d lane1_jobs=%llu lane1_busy_ms=%llu lane1_waited=%llu",
+             n(mercury_vdp1_lane_draws[0]),n(mercury_vdp1_lane_draws[1]),mercury_vdp1_split,n(l1.jobs),n(l1.busy_us/1000),n(l1.waited));
+#ifdef MERCURYGX2_VDP1_LANES_VERIFY
+         {WHBLogPrintf("VDP1 LANES VERIFY draws=%llu bad=%llu bad_bytes=%llu",n(mercury_vdp1_verify_draws),n(mercury_vdp1_verify_bad),n(mercury_vdp1_verify_bytes));}
+#endif
+     }
+#endif
 #endif
 #ifdef MERCURYGX2_VDP2_ASYNC
      {MgxAsyncStats a{},b{};mgx_async_stats_slot(1,&a);mgx_async_stats_slot(2,&b);
@@ -637,6 +666,9 @@ void profile_report(bool force) {
 }
 #endif
 void log_stop(const mercury::BiosIntegration &bios) {
+#ifdef MERCURYGX2_PC_SAMPLE
+    mgx_pc_sampler_stop();mgx_pc_sampler_report([](const char *line){WHBLogPrintf("%s",line);},"stop");
+#endif
 #ifdef MERCURYGX2_MATCH_TRACE
     match_report();
 #endif
@@ -850,11 +882,17 @@ int main() {
 #endif
     mercury::BiosIntegration bios;
 #ifdef MERCURYGX2_GUI
-    static mercury::Menu menu;
+    /* 0.3.1: never destroyed (no static destructor after main: the network
+       thread may still use it); menu.shutdown() joins that thread first */
+    mercury::Menu &menu=*new mercury::Menu;
     mercury::ui::Paths gui_paths;
     gui_paths.sd_root="/vol/external01";gui_paths.app_root=MERCURYGX2_BOOT_ROOT;
     gui_paths.bios_dir=gui_paths.app_root+"/bios";gui_paths.covers_dir=gui_paths.app_root+"/covers";
     gui_paths.settings_file=gui_paths.app_root+"/settings.cfg";
+#ifdef MERCURYGX2_USB_FAT
+    if(const char *usb=mercury::storage_usb_mount())gui_paths.usb_root=usb;
+    WHBLogPrintf("USB FAT mounted=%u status=%s",unsigned(!gui_paths.usb_root.empty()),mercury::storage_usb_status());
+#endif
     const bool gui=menu.init(gui_settings,gui_paths,"v" MERCURYGX2_VERSION);
     bool gui_paused=false,gui_touch_prev=false;
     static mercury::ui::Action gui_action;
@@ -968,6 +1006,20 @@ int main() {
                     menu.app().enter_pause(gui_action.name);
                     const int saved=mercury_saturn_flush_backup();
                     WHBLogPrintf("MENU pause frame=%llu backup_saved=%d",static_cast<unsigned long long>(mercury_saturn_frames()),saved);
+#ifdef MERCURYGX2_PC_SAMPLE
+                    mgx_pc_sampler_report([](const char *line){WHBLogPrintf("%s",line);},"pause");
+#endif
+#ifdef MERCURYGX2_SCSP_TRACE
+                    mgx_scsp_trace_dump([](const char *line){WHBLogPrintf("%s",line);});
+#endif
+#ifdef MERCURYGX2_PAUSE_DUMP
+                    { /* 81: picture data of this pause (last 4 kept): logs/pause-N-*.bin */
+                        static unsigned pause_dumps=0;
+                        const std::string prefix=gui_paths.app_root+"/logs/pause-"+std::to_string(pause_dumps++%4);
+                        const int vg=mgx_vg_dump_last(prefix.c_str()),v1=mercury_saturn_dump_vdp1((prefix+"-vdp1.bin").c_str());
+                        WHBLogPrintf("MENU pause dump=%s vg=%d vdp1=%d",prefix.c_str(),vg,v1);
+                    }
+#endif
                 }
             }
             gui_touch_prev=input.touch;
@@ -1025,7 +1077,7 @@ int main() {
                     WHBLogPrintf("MENU quit game: back to the list");
                     break;
                 case ActionType::ScreenChanged:
-                    mercury::video_set_game_screen(gui_settings.screen);mgx_sound_route(int(gui_settings.screen));
+                    mercury::video_set_game_screen(gui_settings.screen);mercury::video_set_aspect(gui_settings.aspect);mgx_sound_route(int(gui_settings.screen));
                     break;
                 case ActionType::FrameskipChanged:
                     frameskip_limit=gui_settings.frameskip;
@@ -1333,7 +1385,7 @@ int main() {
 #ifdef MERCURYGX2_GUI
             if(gui) {
                 frameskip_limit=gui_settings.frameskip;
-                mercury::video_set_game_screen(gui_settings.screen);mgx_sound_route(int(gui_settings.screen));mgx_sound_pause(0);
+                mercury::video_set_game_screen(gui_settings.screen);mercury::video_set_aspect(gui_settings.aspect);mgx_sound_route(int(gui_settings.screen));mgx_sound_pause(0);
             } else
 #endif
             mercury::video_set_game_screen(selection.screen());
@@ -1373,6 +1425,9 @@ int main() {
             WHBLogPrintf("SATURN DISC boot bios=%s region=%u RAM_MiB=%u image=%s quickload=OFF",boot_bios,boot_region,ram_mib,boot_disc?boot_disc:"EMPTY");
             MGX_BOOT_CHECKPOINT("app.boot.selected",0);
             bios.start(boot_bios,boot_region,ram_mib,boot_disc);
+#ifdef MERCURYGX2_PC_SAMPLE
+            if(mercury::storage_log_ready())mgx_pc_sampler_start(250); /* this thread's core: the emulation core */
+#endif
         }
 #else
         if(input.action_pressed && bios.state()==mercury::IntegrationState::Idle) {
@@ -1538,7 +1593,11 @@ int main() {
                 if(f>=autotest.frames) {
                     autotest.finished=true;profile_report(true);
                     WHBLogPrintf("AUTOTEST done frames=%u",f);
+#ifdef MERCURYGX2_PC_SAMPLE
+                    mgx_pc_sampler_report([](const char *line){WHBLogPrintf("%s",line);},"autotest");
+#endif
                     if(FILE *d=std::fopen(MERCURYGX2_BOOT_ROOT "/autotest.done","w")) {std::fprintf(d,"done %u\n",f);std::fclose(d);}
+                    if(autotest.exit_running) {WHBLogPrintf("AUTOTEST exit with the game running");exit_requested=true;SYSLaunchMenu();continue;}
                 }
             }
 #endif
@@ -1839,7 +1898,22 @@ int main() {
     // already saw it and called video_foreground_released (which also clears the
     // core's pending mark before bios.stop). Exiting while in the foreground keeps
     // the ordinary joins, which are safe there.
+    /* 78: every ProcUI exit comes after a release: the GPU is no longer
+       ours. A game still running (HOME -> Close) is stopped here, after
+       libwhb's ProcUIShutdown: its GPU layer must not wait on GX2 again. */
+    WHBLogPrintf("Shutdown stage=core begin running=%u",unsigned(bios.state()==mercury::IntegrationState::Running));
+#ifdef MERCURYGX2_ACCELERATED
+    mgx_vdp_gpu_foreground_lost();
+#endif
     bios.stop();log_stop(bios);
+    WHBLogPrintf("Shutdown stage=core done");
+#ifdef MERCURYGX2_USB_FAT
+    mercury::storage_usb_unmount(); /* the disc image is closed: nothing reads the drive now */
+    WHBLogPrintf("Shutdown stage=usb done");
+#endif
+#ifdef MERCURYGX2_GUI
+    WHBLogPrintf("Shutdown stage=network begin");menu.shutdown();WHBLogPrintf("Shutdown stage=network done");
+#endif
     WHBLogPrintf("ProcUI exit completed; shutdown presents=%llu",static_cast<unsigned long long>(presents));
 #ifdef MERCURYGX2_PRESENT_ASYNC
     WHBLogPrintf("Shutdown present: release_callback_joins=%u",mercury::video_release_joins());

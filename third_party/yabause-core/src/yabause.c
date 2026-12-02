@@ -469,8 +469,16 @@ void YabFlushBackups(void)
 
 //////////////////////////////////////////////////////////////////////////////
 
+#ifdef MERCURYGX2_BOOT_CHECKPOINTS
+/* MercuryGX2 (GPL-2.0-only), 78: durable log line per subsystem on stop */
+extern void mgx_boot_checkpoint(const char *stage, u32 value);
+#define MGX_STOP_STEP(name) mgx_boot_checkpoint(name, 0)
+#else
+#define MGX_STOP_STEP(name) ((void)0)
+#endif
 void YabauseDeInit(void) {
    SH2DeInit();
+   MGX_STOP_STEP("core.stop.sh2");
 
    if (BiosRom)
       T2MemoryDeInit(BiosRom);
@@ -502,13 +510,16 @@ void YabauseDeInit(void) {
 
    CartDeInit();
    Cs2DeInit();
+   MGX_STOP_STEP("core.stop.cd");
    ScuDeInit();
    ScspDeInit();
+   MGX_STOP_STEP("core.stop.sound");
    Vdp1DeInit();
    Vdp2DeInit();
    SmpcDeInit();
    PerDeInit();
    VideoDeInit();
+   MGX_STOP_STEP("core.stop.video");
    CheatDeInit();
 }
 

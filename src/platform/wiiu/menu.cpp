@@ -146,7 +146,7 @@ int Menu::net_entry(int, const char **argv) {
         m.https_ready_=m.https_.init(reinterpret_cast<const char *>(mgx_cacert_pem), size_t(mgx_cacert_pem_size), wiiu_entropy);
         if(!m.https_ready_) {fail(m.https_.error());return 0;}
     }
-    ACInitialize();
+    if(!m.ac_ready_) {ACInitialize();m.ac_ready_=true;} /* 0.3.1: once; ACFinalize in shutdown() */
     if(NNResult_IsFailure(ACConnect())) {fail("no network");return 0;}
     switch(job) {
     case JobCovers: m.phase_=2;m.fetch_.run(m.https_);m.phase_=3;break;
@@ -173,6 +173,25 @@ bool Menu::start_job(Job job) {
     thread_live_=true;
     OSResumeThread(&thread_);
     return true;
+}
+
+void Menu::shutdown() {
+    if(thread_live_) {
+        cancel_downloads();
+        /* the job stops at its next cancel check; a socket call returns
+           within its timeout (connect: system default) */
+        for(int k=0;k < 100 && !OSIsThreadTerminated(&thread_);++k) OSSleepTicks(OSMillisecondsToTicks(20));
+        if(OSIsThreadTerminated(&thread_)) {
+            OSJoinThread(&thread_, nullptr);
+        } else {
+            WHBLogPrintf("SHUTDOWN network thread still running: detached");
+            OSDetachThread(&thread_);
+            (void)stack_.release(); /* still in use by that thread */
+            return;                 /* AC stays initialised for it too */
+        }
+        thread_live_=false;
+    }
+    if(ac_ready_) {ACFinalize();ac_ready_=false;}
 }
 
 void Menu::start_covers() {

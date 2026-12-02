@@ -174,6 +174,11 @@ int MgxSoundAsync(void) { return mgx_snd_async; }
 # define FLUSH_SCSP()  /*nothing*/
 #endif
 
+#ifdef MERCURYGX2_SCSP_RAM_FULL
+#define MGX_SCSP_RAM_FULL_ON 1
+#else
+#define MGX_SCSP_RAM_FULL_ON 0
+#endif
 int use_new_scsp = 0;
 int new_scsp_outbuf_pos = 0;
 s32 new_scsp_outbuf_l[900] = { 0 };
@@ -1602,6 +1607,11 @@ typedef struct slot_t
   u8 mdy;       // modulation source Y
 
   u8 imxl;      // input sound level
+#ifdef MERCURYGX2_SCSP_DSP
+  u8 mgx_isel;  // 78: DSP input mixer channel (ISEL)
+  u8 mgx_efsdl; // 78: raw EFSDL / EFPAN (effect and CD output levels, Mednafen volume)
+  u8 mgx_efpan;
+#endif
   u8 disll;     // direct sound level left
   u8 dislr;     // direct sound level right
   u8 efsll;     // effect sound level left
@@ -1625,6 +1635,9 @@ typedef struct scsp_t
 {
   u32 mem4b;            // 4mbit memory
   u32 mvol;             // master volume
+#ifdef MERCURYGX2_SCSP_DSP
+  u32 mgx_dac18;        // 78: DAC18B (Mednafen: output << 2)
+#endif
 
   u32 rbl;              // ring buffer lenght
   u32 rbp;              // ring buffer address (pointer)
@@ -1694,6 +1707,20 @@ static s32 scsp_lfo_step[32];                 // directly give the lfo counter s
 static s32 scsp_tl_table[256];                // table of values for total level attentuation
 
 static u8 scsp_reg[0x1000];
+/* MercuryGX2 80 (SCSP_REG_BE): the register file was laid out for a
+ * little-endian host (bytes at a ^ 3, words at a ^ 2). On the big-endian Wii U
+ * a byte read of a slot register's high byte returned its low byte: Rayman's
+ * driver reads byte 0 of a slot (KYONB/SBCTL/SSCTL), keeps its low 3 bits and
+ * writes it back with KYONEX, so the SA high bits went into SSCTL and its
+ * sound effects played from the zero source (silent; Mednafen: SSCTL 0).
+ * Big-endian hosts now keep the registers in Saturn order. */
+#if defined(MERCURYGX2_SCSP_REG_BE) && defined(WORDS_BIGENDIAN)
+#define MGX_RB(a) (a)
+#define MGX_RW(a) (a)
+#else
+#define MGX_RB(a) ((a) ^ 3)
+#define MGX_RW(a) ((a) ^ 2)
+#endif
 
 static u8 *scsp_isr;
 static u8 *scsp_ccr;
@@ -1748,6 +1775,16 @@ scsp_trigger_main_interrupt (u32 id)
   scsp.mintf ();
 }
 
+#ifdef MERCURYGX2_SCSP_KEYLOG
+extern unsigned long long mercury_saturn_frames(void);
+/* Test-only (78): SCSP common register writes and 68000 interrupts in frames MGX_SCSPREG_LOG=a:b */
+static int MgxScspRegLogOn(void)
+{
+   static long a = -2, b = -1;
+   if (a == -2) { const char *e = getenv("MGX_SCSPREG_LOG"); a = -1; if (e) { const char *c = strchr(e, ':'); a = atol(e); b = c ? atol(c + 1) : a; } }
+   return a >= 0 && (long)mercury_saturn_frames() >= a && (long)mercury_saturn_frames() <= b;
+}
+#endif
 static INLINE void
 scsp_trigger_sound_interrupt (u32 id)
 {
@@ -1763,8 +1800,38 @@ scsp_trigger_sound_interrupt (u32 id)
    if (id == 0x8) SCSPLOG ("scsp sound interrupt accepted %.2X lev=%d\n", id, level);
 #endif
 
+#ifdef MERCURYGX2_SCSP_KEYLOG
+   if (MgxScspRegLogOn()) fprintf(stderr, "SINT f=%llu id=%x level=%u\n", mercury_saturn_frames(), (unsigned)id, (unsigned)level);
+#endif
    scsp.sintf (level);
 }
+
+#ifdef MERCURYGX2_SCSP_IRQ_LEVEL
+/* MercuryGX2 78 (Mednafen's SS_SCSP_RecalcSoundInt): the sound CPU's
+ * interrupt line is a level, the highest SCILV level of the pending and
+ * enabled interrupts, recomputed at every change of SCIPD/SCIEB/SCILV. The
+ * Yabause path raised one id at a time: a timer that fired while the 68000
+ * had its interrupts masked was overwritten by the next one and its SCIPD bit
+ * stayed set, so that timer never interrupted again (Die Hard Arcade's driver
+ * lost timer A, its sequencer: no sound effects or voice). */
+static void
+scsp_recalc_sound_interrupt (void)
+{
+   u32 m = scsp.scipd & scsp.scieb, l0, l1, l2, level = 0;
+   if (m & ~0xFFu) m = (m & 0xFF) | 0x80;
+   l0 = scsp.scilv0 & m; l1 = scsp.scilv1 & m; l2 = scsp.scilv2 & m;
+   if (l2) { level |= 4; l1 &= l2; l0 &= l2; }
+   if (l1) { level |= 2; l0 &= l1; }
+   if (l0) level |= 1;
+#ifdef MERCURYGX2_SCSP_KEYLOG
+   if (MgxScspRegLogOn()) fprintf(stderr, "SINT f=%llu pd=%x eb=%x level=%u\n", mercury_saturn_frames(), (unsigned)scsp.scipd, (unsigned)scsp.scieb, (unsigned)level);
+#endif
+   scsp.sintf (level | 0x80000000u); /* bit 31: a level, 0 lowers the line */
+}
+#define MGX_SCSP_SOUND_INT_CHANGED() scsp_recalc_sound_interrupt ()
+#else
+#define MGX_SCSP_SOUND_INT_CHANGED() ((void)0)
+#endif
 
 static void
 scsp_main_interrupt (u32 id)
@@ -1789,8 +1856,12 @@ scsp_sound_interrupt (u32 id)
   scsp.scipd |= id;
   WRITE_THROUGH (scsp.scipd);
 
+#ifdef MERCURYGX2_SCSP_IRQ_LEVEL
+  scsp_recalc_sound_interrupt ();
+#else
   if (scsp.scieb & id)
     scsp_trigger_sound_interrupt (id);
+#endif
 }
 
 ////////////////////////////////////////////////////////////////
@@ -1812,7 +1883,7 @@ scsp_dma (void)
                scsp.dmea, scsp.drga, scsp.dmlen);
     }
 
-  scsp_ccr[0x16 ^ 3] &= 0xE0;
+  scsp_ccr[MGX_RB(0x16)] &= 0xE0;
 
   scsp_sound_interrupt (0x10);
   scsp_main_interrupt (0x10);
@@ -1821,9 +1892,25 @@ scsp_dma (void)
 ////////////////////////////////////////////////////////////////
 // Key ON/OFF event handler
 
+#ifdef MERCURYGX2_SCSP_KEYLOG
+/* Test-only (PPC replay): every key-on request with the slot's state and
+ * parameters, one line on stderr. */
+#include <stdio.h>
+extern unsigned long long mercury_saturn_frames(void);
+static void MgxScspKeyLog(slot_t *slot)
+{
+  fprintf(stderr, "KEYON f=%llu slot=%d acc=%d ecurp=%u ecnt=%d sa=%06x lsa=%x lea=%x pcm8b=%d lpctl=%d ssctl=%d sbctl=%d mdl=%d tl=%d finct=%u disl=%d,%d efs=%d\n",
+          mercury_saturn_frames(), (int)(slot - &(scsp.slot[0])), slot->ecurp == SCSP_ENV_RELEASE, (unsigned)slot->ecurp, (int)slot->ecnt,
+          (unsigned)slot->sa, (unsigned)slot->lsa, (unsigned)(slot->lea >> SCSP_FREQ_LB), slot->pcm8b, slot->lpctl, slot->ssctl, slot->sbctl,
+          slot->mdl, (int)slot->tl, (unsigned)slot->finct, slot->disll, slot->dislr, slot->efsll);
+}
+#endif
 static void
 scsp_slot_keyon (slot_t *slot)
 {
+#ifdef MERCURYGX2_SCSP_KEYLOG
+  MgxScspKeyLog(slot);
+#endif
   // key need to be released before being pressed ;)
   if (slot->ecurp == SCSP_ENV_RELEASE)
     {
@@ -1881,6 +1968,87 @@ scsp_slot_keyoff (slot_t *slot)
     }
 }
 
+#ifdef MERCURYGX2_SCSP_TRACE
+/* MercuryGX2 80: sound trace for a marked console session, printed at each
+ * MENU pause (mgx_scsp_trace_dump): the key-on requests that are new since
+ * the previous KYONEX (KYONB 0 -> 1, accepted or not, with the slot's phase:
+ * a key-on is ignored unless the slot is in release, as in Mednafen) and the
+ * SH-2's writes to the low sound RAM where drivers keep their command area.
+ * Written by the thread that runs the sound, read while the game is paused. */
+#include <stdio.h>
+extern unsigned long long mercury_saturn_frames(void);
+typedef struct { u32 frame, pc, sa; u16 ecnt, vol; u8 slot, acc, phase, disl, disr, efs, ctl; } mgx_trace_key_t;
+typedef struct { u32 frame, addr, val; u8 size; } mgx_trace_cmd_t;
+#define MGX_TRACE_KEYS 128
+#define MGX_TRACE_CMDS 128
+static mgx_trace_key_t mgx_trace_keys[MGX_TRACE_KEYS];
+static mgx_trace_cmd_t mgx_trace_cmds[MGX_TRACE_CMDS];
+static u32 mgx_trace_key_n, mgx_trace_cmd_n, mgx_trace_keyoffs, mgx_trace_prev_key;
+static void mgx_trace_key (slot_t *slot, int idx)
+{
+  mgx_trace_key_t *k = &mgx_trace_keys[mgx_trace_key_n++ % MGX_TRACE_KEYS];
+  k->frame = (u32)mercury_saturn_frames ();
+  k->pc = M68K->GetPC ();
+  k->sa = slot->sa;
+  k->ecnt = (u16)(slot->ecnt >> SCSP_ENV_LB);
+  k->slot = (u8)idx;
+  k->acc = slot->ecurp == SCSP_ENV_RELEASE;
+  k->phase = (u8)slot->ecurp;
+  k->vol = (u16)slot->tl; /* TL as a factor, 1024 = 0 dB */
+  k->disl = slot->disll; k->disr = slot->dislr;
+  k->efs = (u8)slot->efsll;
+  k->ctl = (u8)((slot->lpctl ? 1 : 0) | (slot->pcm8b ? 2 : 0) | (slot->ssctl << 2) | (slot->sbctl << 4));
+}
+static void mgx_trace_cmd (u32 addr, u32 val, u8 size)
+{
+  addr &= 0x7FFFF;
+  if (addr >= 0x400 && addr < 0x800)
+    {
+      mgx_trace_cmd_t *c = &mgx_trace_cmds[mgx_trace_cmd_n++ % MGX_TRACE_CMDS];
+      c->frame = (u32)mercury_saturn_frames ();
+      c->addr = addr; c->val = val; c->size = size;
+    }
+}
+void mgx_scsp_trace_dump (void (*out) (const char *line))
+{
+  char line[200];
+  u32 i, n, first, now = (u32)mercury_saturn_frames ();
+  snprintf (line, sizeof line, "SOUND TRACE frame=%u key_requests=%u keyoffs=%u cmd_writes=%u m68k_pc=%06x",
+            (unsigned)now, (unsigned)mgx_trace_key_n, (unsigned)mgx_trace_keyoffs, (unsigned)mgx_trace_cmd_n, (unsigned)M68K->GetPC ());
+  out (line);
+  n = mgx_trace_key_n < MGX_TRACE_KEYS ? mgx_trace_key_n : MGX_TRACE_KEYS;
+  first = mgx_trace_key_n - n;
+  for (i = first; i < mgx_trace_key_n; i++)
+    {
+      const mgx_trace_key_t *k = &mgx_trace_keys[i % MGX_TRACE_KEYS];
+      if (now - k->frame > 240) continue;
+      snprintf (line, sizeof line, "SOUND KEY f=%u slot=%u acc=%u phase=%u ecnt=%u sa=%05x vol=%u dis=%u,%u efs=%u ctl=%02x pc=%06x",
+                (unsigned)k->frame, k->slot, k->acc, k->phase, k->ecnt, (unsigned)k->sa, k->vol, k->disl, k->disr, k->efs, k->ctl, (unsigned)k->pc);
+      out (line);
+    }
+  n = mgx_trace_cmd_n < MGX_TRACE_CMDS ? mgx_trace_cmd_n : MGX_TRACE_CMDS;
+  first = mgx_trace_cmd_n - n;
+  for (i = first; i < mgx_trace_cmd_n; i++)
+    {
+      const mgx_trace_cmd_t *c = &mgx_trace_cmds[i % MGX_TRACE_CMDS];
+      if (now - c->frame > 240) continue;
+      snprintf (line, sizeof line, "SOUND CMD f=%u %c %05x %08x", (unsigned)c->frame, c->size, (unsigned)c->addr, (unsigned)c->val);
+      out (line);
+    }
+  for (i = 0; i < 32; i++)
+    {
+      const slot_t *s = &scsp.slot[i];
+      snprintf (line, sizeof line, "SOUND SLOT %u key=%u phase=%u ecnt=%u sa=%05x fcnt=%x lea=%x lp=%u",
+                (unsigned)i, (unsigned)s->key, (unsigned)s->ecurp, (unsigned)(s->ecnt >> SCSP_ENV_LB), (unsigned)s->sa,
+                (unsigned)(s->fcnt >> SCSP_FREQ_LB), (unsigned)(s->lea >> SCSP_FREQ_LB), (unsigned)s->lpctl);
+      out (line);
+    }
+}
+#define MGX_TRACE_CMD(addr, val, size) mgx_trace_cmd ((addr), (val), (size))
+#else
+#define MGX_TRACE_CMD(addr, val, size) ((void)0)
+#endif
+
 static void
 scsp_slot_keyonoff (void)
 {
@@ -1888,6 +2056,15 @@ scsp_slot_keyonoff (void)
 
   for(slot = &(scsp.slot[0]); slot < &(scsp.slot[32]); slot++)
     {
+#ifdef MERCURYGX2_SCSP_TRACE
+      const int idx = (int)(slot - &(scsp.slot[0]));
+      const u32 bit = 1u << idx;
+      if (slot->key && !(mgx_trace_prev_key & bit))
+        mgx_trace_key (slot, idx);
+      else if (!slot->key && slot->ecurp != SCSP_ENV_RELEASE)
+        mgx_trace_keyoffs++;
+      mgx_trace_prev_key = slot->key ? (mgx_trace_prev_key | bit) : (mgx_trace_prev_key & ~bit);
+#endif
       if (slot->key)
         scsp_slot_keyon (slot);
       else
@@ -1984,7 +2161,7 @@ scsp_slot_set_b (u32 s, u32 a, u8 d)
 
   SCSPLOG("slot %d : reg %.2X = %.2X\n", s, a & 0x1F, d);
 
-  scsp_isr[a ^ 3] = d;
+  scsp_isr[MGX_RB(a)] = d;
 
   switch (a & 0x1F)
     {
@@ -2209,6 +2386,9 @@ scsp_slot_set_b (u32 s, u32 a, u8 d)
       return;
 
     case 0x15: // ISEL/OMXL
+#ifdef MERCURYGX2_SCSP_DSP
+      slot->mgx_isel = (d >> 3) & 0xF;
+#endif
       if (d & 7)
         slot->imxl = ((d & 7) ^ 7) + SCSP_ENV_HB;
       else
@@ -2245,6 +2425,9 @@ scsp_slot_set_b (u32 s, u32 a, u8 d)
       return;
 
     case 0x17: // EFSDL/EFPAN
+#ifdef MERCURYGX2_SCSP_DSP
+      slot->mgx_efsdl = (d >> 5) & 7; slot->mgx_efpan = d & 0x1F;
+#endif
       if (d & 0xE0)
         {
           slot->efslr = slot->efsll = (((d >> 5) & 7) ^ 7) + SCSP_ENV_HB;
@@ -2280,7 +2463,7 @@ scsp_slot_set_w (u32 s, s32 a, u16 d)
 
   SCSPLOG ("slot %d : reg %.2X = %.4X\n", s, a & 0x1E, d);
 
-  *(u16 *)&scsp_isr[a ^ 2] = d;
+  *(u16 *)&scsp_isr[MGX_RW(a)] = d;
 
   switch (a & 0x1E)
     {
@@ -2448,6 +2631,9 @@ scsp_slot_set_w (u32 s, s32 a, u16 d)
       return;
 
     case 0x14: // ISEL/OMXL
+#ifdef MERCURYGX2_SCSP_DSP
+      slot->mgx_isel = (d >> 3) & 0xF;
+#endif
       if (d & 7)
         slot->imxl = ((d & 7) ^ 7) + SCSP_ENV_HB;
       else
@@ -2455,6 +2641,9 @@ scsp_slot_set_w (u32 s, s32 a, u16 d)
       return;
 
     case 0x16: // DISDL/DIPAN/EFSDL/EFPAN
+#ifdef MERCURYGX2_SCSP_DSP
+      slot->mgx_efsdl = (d >> 5) & 7; slot->mgx_efpan = d & 0x1F;
+#endif
       if (d & 0xE000)
         {
           // adjusted fr enveloppe calculation
@@ -2513,7 +2702,7 @@ scsp_slot_set_w (u32 s, s32 a, u16 d)
 static u8
 scsp_slot_get_b (u32 s, u32 a)
 {
-  u8 val = scsp_isr[a ^ 3];
+  u8 val = scsp_isr[MGX_RB(a)];
 
   // Mask out keyonx
   if ((a & 0x1F) == 0x00) val &= 0xEF;
@@ -2525,7 +2714,7 @@ scsp_slot_get_b (u32 s, u32 a)
 
 static u16 scsp_slot_get_w(u32 s, u32 a)
 {
-  u16 val = *(u16 *)&scsp_isr[a ^ 2];
+  u16 val = *(u16 *)&scsp_isr[MGX_RW(a)];
 
   if ((a & 0x1E) == 0x00) return val &= 0xEFFF;
 
@@ -2545,15 +2734,22 @@ scsp_set_b (u32 a, u8 d)
       SCSPLOG("scsp : reg %.2X = %.2X\n", a & 0x3F, d);
     }
 
-  scsp_ccr[a ^ 3] = d;
+  scsp_ccr[MGX_RB(a)] = d;
+#ifdef MERCURYGX2_SCSP_KEYLOG
+  if (MgxScspRegLogOn()) fprintf(stderr, "SREG f=%llu b %02x %02x\n", mercury_saturn_frames(), (unsigned)(a & 0x3F), (unsigned)d);
+#endif
 
   switch (a & 0x3F)
     {
     case 0x00: // MEM4MB/DAC18B
       scsp.mem4b = (d >> 1) & 0x1;
-      if (scsp.mem4b)
+#ifdef MERCURYGX2_SCSP_DSP
+      scsp.mgx_dac18 = d & 1;
+#endif
+      if (scsp.mem4b || MGX_SCSP_RAM_FULL_ON)
         {
           M68K->SetFetch(0x000000, 0x080000, (pointer)SoundRam);
+          if (MGX_SCSP_RAM_FULL_ON) M68K->SetFetch(0x080000, 0x100000, (pointer)SoundRam);
         }
       else
         {
@@ -2644,11 +2840,16 @@ scsp_set_b (u32 a, u8 d)
       int i;
       scsp.scieb = (scsp.scieb & 0xFF) + (d << 8);
 
+#ifdef MERCURYGX2_SCSP_IRQ_LEVEL
+      (void)i;
+      MGX_SCSP_SOUND_INT_CHANGED();
+#else
       for (i = 0; i < 3; i++)
         {
           if (scsp.scieb & (1 << i) && scsp.scipd & (1 << i))
             scsp_trigger_sound_interrupt ((1 << (i+8)));
         }
+#endif
 
       return;
     }
@@ -2659,9 +2860,12 @@ scsp_set_b (u32 a, u8 d)
 
       for (i = 0; i < 8; i++)
         {
+#ifndef MERCURYGX2_SCSP_IRQ_LEVEL
           if (scsp.scieb & (1 << i) && scsp.scipd & (1 << i))
             scsp_trigger_sound_interrupt ((1 << i));
+#endif
         }
+      MGX_SCSP_SOUND_INT_CHANGED();
       return;
     }
     case 0x21: // SCIPD(low byte)
@@ -2670,22 +2874,27 @@ scsp_set_b (u32 a, u8 d)
 
     case 0x22: // SCIRE(high byte)
       scsp.scipd &= ~(d << 8);
+      MGX_SCSP_SOUND_INT_CHANGED();
       return;
 
     case 0x23: // SCIRE(low byte)
       scsp.scipd &= ~(u32)d;
+      MGX_SCSP_SOUND_INT_CHANGED();
       return;
 
     case 0x25: // SCILV0
       scsp.scilv0 = d;
+      MGX_SCSP_SOUND_INT_CHANGED();
       return;
 
     case 0x27: // SCILV1
       scsp.scilv1 = d;
+      MGX_SCSP_SOUND_INT_CHANGED();
       return;
 
     case 0x29: // SCILV2
       scsp.scilv2 = d;
+      MGX_SCSP_SOUND_INT_CHANGED();
       return;
 
     case 0x2A: // MCIEB(high byte)
@@ -2719,16 +2928,23 @@ scsp_set_w (u32 a, u16 d)
       SCSPLOG("scsp : reg %.2X = %.4X\n", a & 0x3E, d);
     }
 
-  *(u16 *)&scsp_ccr[a ^ 2] = d;
+  *(u16 *)&scsp_ccr[MGX_RW(a)] = d;
+#ifdef MERCURYGX2_SCSP_KEYLOG
+  if (MgxScspRegLogOn()) fprintf(stderr, "SREG f=%llu w %02x %04x\n", mercury_saturn_frames(), (unsigned)(a & 0x3E), (unsigned)d);
+#endif
 
   switch (a & 0x3E)
     {
     case 0x00: // MEM4MB/DAC18B/VER/MVOL
       scsp.mem4b = (d >> 9) & 0x1;
+#ifdef MERCURYGX2_SCSP_DSP
+      scsp.mgx_dac18 = (d >> 8) & 1;
+#endif
       scsp.mvol = d & 0xF;
-      if (scsp.mem4b)
+      if (scsp.mem4b || MGX_SCSP_RAM_FULL_ON)
         {
           M68K->SetFetch(0x000000, 0x080000, (pointer)SoundRam);
+          if (MGX_SCSP_RAM_FULL_ON) M68K->SetFetch(0x080000, 0x100000, (pointer)SoundRam);
         }
       else
         {
@@ -2793,9 +3009,12 @@ scsp_set_w (u32 a, u16 d)
       scsp.scieb = d;
       for (i = 0; i < 11; i++)
         {
+#ifndef MERCURYGX2_SCSP_IRQ_LEVEL
           if (scsp.scieb & (1 << i) && scsp.scipd & (1 << i))
             scsp_trigger_sound_interrupt ((1 << i));
+#endif
         }
+      MGX_SCSP_SOUND_INT_CHANGED();
       return;
     }
     case 0x20: // SCIPD
@@ -2804,18 +3023,22 @@ scsp_set_w (u32 a, u16 d)
 
     case 0x22: // SCIRE
       scsp.scipd &= ~d;
+      MGX_SCSP_SOUND_INT_CHANGED();
       return;
 
     case 0x24: // SCILV0
       scsp.scilv0 = d;
+      MGX_SCSP_SOUND_INT_CHANGED();
       return;
 
     case 0x26: // SCILV1
       scsp.scilv1 = d;
+      MGX_SCSP_SOUND_INT_CHANGED();
       return;
 
     case 0x28: // SCILV2
       scsp.scilv2 = d;
+      MGX_SCSP_SOUND_INT_CHANGED();
       return;
 
     case 0x2A: // MCIEB
@@ -2854,7 +3077,7 @@ scsp_get_b (u32 a)
   switch (a)
     {
     case 0x01: // VER/MVOL
-      scsp_ccr[a ^ 3] &= 0x0F;
+      scsp_ccr[MGX_RB(a)] &= 0x0F;
       break;
 
     case 0x04: // Midi flags register
@@ -2891,7 +3114,7 @@ scsp_get_b (u32 a)
       return scsp.mcipd;
     }
 
-  return scsp_ccr[a ^ 3];
+  return scsp_ccr[MGX_RB(a)];
 }
 
 static u16
@@ -2907,7 +3130,7 @@ scsp_get_w (u32 a)
   switch (a)
     {
     case 0x00: // MEM4MB/DAC18B/VER/MVOL
-      *(u16 *)&scsp_ccr[a ^ 2] &= 0xFF0F;
+      *(u16 *)&scsp_ccr[MGX_RW(a)] &= 0xFF0F;
       break;
 
     case 0x04: // Midi flags/MIBUF
@@ -2942,7 +3165,7 @@ scsp_get_w (u32 a)
       return scsp.mcipd;
     }
 
-  return *(u16 *)&scsp_ccr[a ^ 2];
+  return *(u16 *)&scsp_ccr[MGX_RW(a)];
 }
 
 ////////////////////////////////////////////////////////////////
@@ -2980,6 +3203,26 @@ scsp_get_w (u32 a)
               (slot->lfoemw[(slot->lfocnt >> SCSP_LFO_LB) & SCSP_LFO_MASK] >> \
                slot->lfoems);
 
+#ifdef MERCURYGX2_SCSP_DSP
+/* 78: each slot also feeds the DSP input mixer MIXS[ISEL] at IMXL
+ * (Mednafen: (sample << 4) >> (7 - IMXL), dsp_inf adds the << 4); a muted
+ * direct level (31) adds nothing, as the slot may run only for its send. */
+static s32 mgx_mixs[16][2048];
+#define MGX_MIXS(sh) if (slot->imxl < 31) mgx_mixs[slot->mgx_isel][scsp_buf_pos] += out >> (sh);
+#define MGX_DIR(buf, lv, sh) if ((lv) < 31) buf[scsp_buf_pos] += out >> (sh);
+#define SCSP_OUT_8B_L \
+  if ((out) && (slot->env > 0)) { out *= slot->env; MGX_DIR(scsp_bufL, slot->disll, slot->disll - 8) MGX_MIXS(slot->imxl - 8) }
+#define SCSP_OUT_8B_R \
+  if ((out) && (slot->env > 0)) { out *= slot->env; MGX_DIR(scsp_bufR, slot->dislr, slot->dislr - 8) MGX_MIXS(slot->imxl - 8) }
+#define SCSP_OUT_8B_LR \
+  if ((out) && (slot->env > 0)) { out *= slot->env; MGX_DIR(scsp_bufL, slot->disll, slot->disll - 8) MGX_DIR(scsp_bufR, slot->dislr, slot->dislr - 8) MGX_MIXS(slot->imxl - 8) }
+#define SCSP_OUT_16B_L \
+  if ((out) && (slot->env > 0)) { out *= slot->env; MGX_DIR(scsp_bufL, slot->disll, slot->disll) MGX_MIXS(slot->imxl) }
+#define SCSP_OUT_16B_R \
+  if ((out) && (slot->env > 0)) { out *= slot->env; MGX_DIR(scsp_bufR, slot->dislr, slot->dislr) MGX_MIXS(slot->imxl) }
+#define SCSP_OUT_16B_LR \
+  if ((out) && (slot->env > 0)) { out *= slot->env; MGX_DIR(scsp_bufL, slot->disll, slot->disll) MGX_DIR(scsp_bufR, slot->dislr, slot->dislr) MGX_MIXS(slot->imxl) }
+#else
 #define SCSP_OUT_8B_L \
   if ((out) && (slot->env > 0))                            \
     {                                                      \
@@ -3023,6 +3266,8 @@ scsp_get_w (u32 a)
     scsp_bufL[scsp_buf_pos] += out >> slot->disll; \
     scsp_bufR[scsp_buf_pos] += out >> slot->dislr; \
   }
+
+#endif
 
 #define SCSP_UPDATE_PHASE \
   if ((slot->fcnt += slot->finc) > slot->lea) \
@@ -3687,6 +3932,74 @@ static void (*scsp_slot_update_p[2][2][2][2][2])(slot_t *slot) =
   }
 };
 
+#ifdef MERCURYGX2_SCSP_DSP
+/* 78: CD audio of this block, the DSP's external inputs EXTS0/1 */
+static s16 mgx_extl[2048], mgx_extr[2048];
+#ifdef MERCURYGX2_SCSP_KEYLOG
+s64 mgx_dsp_ext_sum, mgx_dsp_ef_sum;
+#endif
+/* Mednafen SDL_PAN_ToVolume: 1.14 fixed-point levels of a send level and pan */
+static void mgx_sdl_pan(s32 *out, unsigned level, unsigned pan)
+{
+   unsigned basev = level ? (0x80u << level) : 0, panv = basev >> ((pan & 0x0F) >> 1);
+   if (pan & 0x01) panv -= panv >> 2;
+   if ((pan & 0x0F) == 0x0F) panv = 0;
+   out[(pan & 0x10) ? 1 : 0] = (s32)panv;
+   out[(pan & 0x10) ? 0 : 1] = (s32)basev;
+}
+/* After the slots: per sample, the DSP program over MIXS/EXTS, then its 16
+ * outputs (EFREG) and the two EXTS through EFSDL/EFPAN of slots 0..17, and
+ * the master volume over the whole mix (Mednafen SS_SCSP sample loop). */
+static void mgx_scsp_effects(s32 *bufL, s32 *bufR, u32 len)
+{
+   s32 vol[18][2];
+   unsigned i, n, any = 0;
+   for (i = 0; i < 18; ++i) { mgx_sdl_pan(vol[i], scsp.slot[i].mgx_efsdl, scsp.slot[i].mgx_efpan); any |= (unsigned)(vol[i][0] | vol[i][1]); }
+   for (n = 0; n < len; ++n)
+   {
+      for (i = 0; i < 16; ++i) if (mgx_mixs[i][n]) dsp_inf.set_mixs(i, (u32)mgx_mixs[i][n]);
+      dsp_inf.set_rbl_rbp(scsp.rbl, scsp.rbp >> 13);
+      dsp_inf.set_exts((u32)(s32)mgx_extl[n], (u32)(s32)mgx_extr[n]);
+      dsp_inf.exec();
+#ifdef MERCURYGX2_SCSP_KEYLOG
+      {  extern s64 mgx_dsp_ext_sum, mgx_dsp_ef_sum; unsigned k;
+         mgx_dsp_ext_sum += (mgx_extl[n] < 0 ? -mgx_extl[n] : mgx_extl[n]);
+         for (k = 0; k < 16; ++k) { const s32 e = (s16)dsp_inf.get_effect_out((int)k); mgx_dsp_ef_sum += e < 0 ? -e : e; } }
+#endif
+      if (any)
+         for (i = 0; i < 18; ++i)
+         {
+            const s32 e = (s16)dsp_inf.get_effect_out((int)i);
+            if (e) { bufL[n] += (e * vol[i][0]) >> 14; bufR[n] += (e * vol[i][1]) >> 14; }
+         }
+   }
+#ifdef MERCURYGX2_SCSP_KEYLOG
+   {  static unsigned calls; extern int mgx_dsp_steps_get(void);
+      if ((++calls % 60) == 0 && getenv("MGX_DSPMIX_LOG")) {
+         s64 mx = 0, ef = 0; unsigned k;
+         for (k = 0; k < 16; ++k) for (n = 0; n < len; ++n) mx += mgx_mixs[k][n] < 0 ? -mgx_mixs[k][n] : mgx_mixs[k][n];
+         for (k = 0; k < 16; ++k) { const s32 e = (s16)dsp_inf.get_effect_out((int)k); ef += e < 0 ? -e : e; }
+         extern s64 mgx_dsp_ext_sum, mgx_dsp_ef_sum;
+         fprintf(stderr, "DSPMIX f=%llu ext=%lld efsum=%lld mvol=%u steps=%d mixs=%lld efreg=%lld any=%u ef16=%u/%x ef17=%u/%x ef0=%u/%x rbl=%u rbp=%u\n", mercury_saturn_frames(), (long long)mgx_dsp_ext_sum, (long long)mgx_dsp_ef_sum, (unsigned)scsp.mvol, mgx_dsp_steps_get(), (long long)mx, (long long)ef, any,
+                 scsp.slot[16].mgx_efsdl, scsp.slot[16].mgx_efpan, scsp.slot[17].mgx_efsdl, scsp.slot[17].mgx_efpan, scsp.slot[0].mgx_efsdl, scsp.slot[0].mgx_efpan, (unsigned)scsp.rbl, (unsigned)(scsp.rbp >> 13));
+         mgx_dsp_ext_sum = mgx_dsp_ef_sum = 0;
+      } }
+#endif
+   {  unsigned mv = 2u << (scsp.mvol >> 1);
+      if (!(scsp.mvol & 1)) mv -= mv >> 2;
+      if (!scsp.mvol) mv = 0;
+      if (mv != 256)
+         for (n = 0; n < len; ++n) { bufL[n] = (bufL[n] * (s32)mv) >> 8; bufR[n] = (bufR[n] * (s32)mv) >> 8; }
+   }
+   if (scsp.mgx_dac18)  /* 18-bit DAC: Mednafen shifts the 16-bit clamped mix left by 2 (here saturated, not wrapped) */
+      for (n = 0; n < len; ++n)
+      {
+         s32 l = bufL[n] > 32767 ? 32767 : bufL[n] < -32768 ? -32768 : bufL[n];
+         s32 r = bufR[n] > 32767 ? 32767 : bufR[n] < -32768 ? -32768 : bufR[n];
+         bufL[n] = l * 4; bufR[n] = r * 4;
+      }
+}
+#endif
 void
 scsp_update (s32 *bufL, s32 *bufR, u32 len)
 {
@@ -3694,6 +4007,11 @@ scsp_update (s32 *bufL, s32 *bufR, u32 len)
 
    scsp_bufL = bufL;
    scsp_bufR = bufR;
+#ifdef MERCURYGX2_SCSP_DSP
+   if (len > 2048) len = 2048;
+   {  unsigned i; for (i = 0; i < 16; ++i) memset(mgx_mixs[i], 0, len * sizeof(s32)); }
+   memset(mgx_extl, 0, len * sizeof(s16)); memset(mgx_extr, 0, len * sizeof(s16));
+#endif
 
    for (slot = &(scsp.slot[0]); slot < &(scsp.slot[32]); slot++)
    {
@@ -3725,6 +4043,15 @@ scsp_update (s32 *bufL, s32 *bufR, u32 len)
       scsp_buf_len = len;
       scsp_buf_pos = 0;
 
+#ifdef MERCURYGX2_SCSP_DSP
+      /* the effect send goes to the DSP; a slot with only a send still runs */
+      {  const int send = slot->imxl < 31;
+         scsp_slot_update_p[(slot->lfofms == 31) ? 0 : 1]
+            [(slot->lfoems == 31) ? 0 : 1]
+         [(slot->pcm8b == 0) ? 1 : 0]
+         [(slot->disll == 31 && !send) ? 0 : 1]
+         [(slot->dislr == 31 && !send) ? 0 : 1](slot); }
+#else
       // take effect sound volume if no direct sound volume...
       if ((slot->disll == 31) && (slot->dislr == 31))
       {
@@ -3739,6 +4066,7 @@ scsp_update (s32 *bufL, s32 *bufR, u32 len)
       [(slot->pcm8b == 0) ? 1 : 0]
       [(slot->disll == 31) ? 0 : 1]
       [(slot->dislr == 31) ? 0 : 1](slot);
+#endif
    }
 
    if (cdda_out_left > 0)
@@ -3768,6 +4096,11 @@ scsp_update (s32 *bufL, s32 *bufR, u32 len)
             s32 out;
 
             out = (s32)(s16)((buf[1] << 8) | buf[0]);
+#ifdef MERCURYGX2_SCSP_DSP
+            mgx_extl[scsp_buf_pos] = (s16)out; /* EXTS0, mixed through slot 16's EFSDL */
+            out = (s32)(s16)((buf[3] << 8) | buf[2]);
+            mgx_extr[scsp_buf_pos] = (s16)out;
+#else
 
             if (out)
                scsp_bufL[scsp_buf_pos] += out;
@@ -3776,6 +4109,7 @@ scsp_update (s32 *bufL, s32 *bufR, u32 len)
 
             if (out)
                scsp_bufR[scsp_buf_pos] += out;
+#endif
          }
 
          cdda_out_left -= this_len * 4;
@@ -3785,6 +4119,9 @@ scsp_update (s32 *bufL, s32 *bufR, u32 len)
    {
       SCSPLOG("WARNING: CDDA buffer underrun\n");
    }
+#ifdef MERCURYGX2_SCSP_DSP
+   mgx_scsp_effects(scsp_bufL, scsp_bufR, len);
+#endif
 }
 
 void
@@ -3983,6 +4320,7 @@ scsp_midi_out_read (void)
 ////////////////////////////////////////////////////////////////
 // Access
 
+void FASTCALL scsp_w_w (u32 a, u16 d);
 void FASTCALL
 scsp_w_b (u32 a, u8 d)
 {
@@ -4010,10 +4348,24 @@ scsp_w_b (u32 a, u8 d)
     {
 
     }
+#ifdef MERCURYGX2_SCSP_DSP
+  /* 78: byte writes to COEF/MADRS/MPRO reach the DSP (the word with this byte replaced) */
+  else if (a >= 0x700 && a < 0xC00 && (a < 0x7A0 || a >= 0x800))
+    {
+      u16 w;
+      const u32 wa = a & ~1u;
+      if (wa < 0x780) w = (u16)(dsp_inf.get_coef((wa - 0x700) / 2) << 3);
+      else if (wa < 0x7A0) w = (u16)dsp_inf.get_madrs((wa - 0x780) / 2);
+      else w = (u16)(dsp_inf.get_mpro((wa - 0x800) / 8) >> (48 - 16 * ((wa >> 1) & 3)));
+      w = (a & 1) ? (u16)((w & 0xFF00) | d) : (u16)((w & 0x00FF) | (d << 8));
+      scsp_w_w(wa, w);
+      return;
+    }
+#endif
   else if (a < 0xee4)
     {
       a &= 0x3ff;
-      scsp_dcr[a ^ 3] = d;
+      scsp_dcr[MGX_RB(a)] = d;
       return;
     }
 
@@ -4104,7 +4456,7 @@ scsp_w_w (u32 a, u16 d)
   else if (a < 0xee4)
     {
       a &= 0x3ff;
-      *(u16 *)&scsp_dcr[a ^ 2] = d;
+      *(u16 *)&scsp_dcr[MGX_RW(a)] = d;
       return;
     }
 
@@ -4152,6 +4504,14 @@ scsp_w_d (u32 a, u32 d)
     {
 
     }
+#ifdef MERCURYGX2_SCSP_DSP
+  else if (a >= 0x700 && a < 0xC00 && (a < 0x7A0 || a >= 0x800))
+    {  /* 78: long writes to COEF/MADRS/MPRO reach the DSP as two words */
+      scsp_w_w(a, (u16)(d >> 16));
+      scsp_w_w(a + 2, (u16)d);
+      return;
+    }
+#endif
   else if (a < 0xee4)
     {
       a &= 0x3ff;
@@ -4681,11 +5041,15 @@ SoundRamReadByte (u32 addr)
 {
   addr &= 0xFFFFF;
 
+#ifdef MERCURYGX2_SCSP_RAM_FULL
+  addr &= 0x7FFFF; /* MercuryGX2 77: always 512 KiB, mirrored (Mednafen, Ymir); the 68000 sees it so too */
+#else
   // If mem4b is set, mirror ram every 256k
   if (scsp.mem4b == 0)
     addr &= 0x3FFFF;
   else if (addr > 0x7FFFF)
     return 0xFF;
+#endif
 
   return T2ReadByte (SoundRam, addr);
 }
@@ -4697,11 +5061,15 @@ SoundRamWriteByte (u32 addr, u8 val)
 {
   addr &= 0xFFFFF;
 
+#ifdef MERCURYGX2_SCSP_RAM_FULL
+  addr &= 0x7FFFF; /* MercuryGX2 77: always 512 KiB, mirrored (Mednafen, Ymir); the 68000 sees it so too */
+#else
   // If mem4b is set, mirror ram every 256k
   if (scsp.mem4b == 0)
     addr &= 0x3FFFF;
   else if (addr > 0x7FFFF)
     return;
+#endif
 
   T2WriteByte (SoundRam, addr, val);
   M68K->WriteNotify (addr, 1);
@@ -4714,10 +5082,14 @@ SoundRamReadWord (u32 addr)
 {
   addr &= 0xFFFFF;
 
+#ifdef MERCURYGX2_SCSP_RAM_FULL
+  addr &= 0x7FFFF; /* MercuryGX2 77: always 512 KiB, mirrored (Mednafen, Ymir); the 68000 sees it so too */
+#else
   if (scsp.mem4b == 0)
     addr &= 0x3FFFF;
   else if (addr > 0x7FFFF)
     return 0xFFFF;
+#endif
 
   return T2ReadWord (SoundRam, addr);
 }
@@ -4729,11 +5101,15 @@ SoundRamWriteWord (u32 addr, u16 val)
 {
   addr &= 0xFFFFF;
 
+#ifdef MERCURYGX2_SCSP_RAM_FULL
+  addr &= 0x7FFFF; /* MercuryGX2 77: always 512 KiB, mirrored (Mednafen, Ymir); the 68000 sees it so too */
+#else
   // If mem4b is set, mirror ram every 256k
   if (scsp.mem4b == 0)
     addr &= 0x3FFFF;
   else if (addr > 0x7FFFF)
     return;
+#endif
 
   T2WriteWord (SoundRam, addr, val);
   M68K->WriteNotify (addr, 2);
@@ -4746,11 +5122,15 @@ SoundRamReadLong (u32 addr)
 {
   addr &= 0xFFFFF;
 
+#ifdef MERCURYGX2_SCSP_RAM_FULL
+  addr &= 0x7FFFF; /* MercuryGX2 77: always 512 KiB, mirrored (Mednafen, Ymir); the 68000 sees it so too */
+#else
   // If mem4b is set, mirror ram every 256k
   if (scsp.mem4b == 0)
     addr &= 0x3FFFF;
   else if (addr > 0x7FFFF)
     return 0xFFFFFFFF;
+#endif
 
   return T2ReadLong (SoundRam, addr);
 }
@@ -4762,11 +5142,15 @@ SoundRamWriteLong (u32 addr, u32 val)
 {
   addr &= 0xFFFFF;
 
+#ifdef MERCURYGX2_SCSP_RAM_FULL
+  addr &= 0x7FFFF; /* MercuryGX2 77: always 512 KiB, mirrored (Mednafen, Ymir); the 68000 sees it so too */
+#else
   // If mem4b is set, mirror ram every 256k
   if (scsp.mem4b == 0)
     addr &= 0x3FFFF;
   else if (addr > 0x7FFFF)
     return;
+#endif
 
   T2WriteLong (SoundRam, addr, val);
   M68K->WriteNotify (addr, 4);
@@ -4837,10 +5221,24 @@ Sh2SoundRamReadByte(SH2_struct *sh, u32 addr)
 
 //////////////////////////////////////////////////////////////////////////////
 
+#ifdef MERCURYGX2_SCSP_KEYLOG
+/* Test-only (78): SH-2 writes to sound RAM in frames MGX_SNDRAM_LOG=a:b */
+static int MgxSndRamLogOn(void)
+{
+   static long a = -2, b = -1;
+   if (a == -2) { const char *e = getenv("MGX_SNDRAM_LOG"); a = -1; if (e) { const char *c = strchr(e, ':'); a = atol(e); b = c ? atol(c + 1) : a; } }
+   return a >= 0 && (long)mercury_saturn_frames() >= a && (long)mercury_saturn_frames() <= b;
+}
+#define MGX_SNDRAM_LOG(sz, addr, val) do { if (MgxSndRamLogOn()) fprintf(stderr, "SRW f=%llu %c %05x %08x\n", mercury_saturn_frames(), sz, (unsigned)((addr) & 0xFFFFF), (unsigned)(val)); } while (0)
+#else
+#define MGX_SNDRAM_LOG(sz, addr, val) ((void)0)
+#endif
 void FASTCALL
 Sh2SoundRamWriteByte(SH2_struct *sh, u32 addr, u8 val)
 {
    MGX_SOUND_SYNC();
+   MGX_SNDRAM_LOG('b', addr, val);
+   MGX_TRACE_CMD(addr, val, 'b');
    SoundRamWriteByte(addr, val);
 }
 
@@ -4859,6 +5257,8 @@ void FASTCALL
 Sh2SoundRamWriteWord(SH2_struct *sh, u32 addr, u16 val)
 {
    MGX_SOUND_SYNC();
+   MGX_SNDRAM_LOG('w', addr, val);
+   MGX_TRACE_CMD(addr, val, 'w');
    SoundRamWriteWord(addr, val);
 }
 
@@ -4877,6 +5277,8 @@ void FASTCALL
 Sh2SoundRamWriteLong(SH2_struct *sh, u32 addr, u32 val)
 {
    MGX_SOUND_SYNC();
+   MGX_SNDRAM_LOG('l', addr, val);
+   MGX_TRACE_CMD(addr, val, 'l');
    SoundRamWriteLong(addr, val);
 }
 
@@ -4901,10 +5303,15 @@ ScspInit (int coreid)
   M68K->SetWriteB ((C68K_WRITE *)c68k_byte_write);
   M68K->SetWriteW ((C68K_WRITE *)c68k_word_write);
 
+#ifdef MERCURYGX2_SCSP_RAM_FULL
+  M68K->SetFetch (0x000000, 0x080000, (pointer)SoundRam); /* 512 KiB, mirrored once */
+  M68K->SetFetch (0x080000, 0x100000, (pointer)SoundRam);
+#else
   M68K->SetFetch (0x000000, 0x040000, (pointer)SoundRam);
   M68K->SetFetch (0x040000, 0x080000, (pointer)SoundRam);
   M68K->SetFetch (0x080000, 0x0C0000, (pointer)SoundRam);
   M68K->SetFetch (0x0C0000, 0x100000, (pointer)SoundRam);
+#endif
 
   IsM68KRunning = 0;
 
@@ -5045,10 +5452,17 @@ ScspDeInit (void)
 
 //////////////////////////////////////////////////////////////////////////////
 
+#ifdef MERCURYGX2_SCSP_KEYLOG
+/* Test-only: 68000 state for the replay runner (MGX_NATIVE_M68K) */
+int mgx_m68k_state(u32 *pc) { if (pc) *pc = M68K->GetPC(); return IsM68KRunning; }
+#endif
 void
 M68KStart (void)
 {
   MGX_SOUND_SYNC();
+#ifdef MERCURYGX2_SCSP_KEYLOG
+  fprintf(stderr, "M68K start f=%llu\n", mercury_saturn_frames());
+#endif
   M68K->Reset ();
   savedcycles = 0;
   IsM68KRunning = 1;
@@ -5060,6 +5474,9 @@ void
 M68KStop (void)
 {
   MGX_SOUND_SYNC();
+#ifdef MERCURYGX2_SCSP_KEYLOG
+  fprintf(stderr, "M68K stop f=%llu\n", mercury_saturn_frames());
+#endif
   IsM68KRunning = 0;
 }
 
@@ -5353,6 +5770,46 @@ ScspExecBody (void)
   ScspInternalVars->scsptiming2 &= 0xFFFF; // Keep fractional part
   ScspInternalVars->scsptiming1++;
 
+#ifdef MERCURYGX2_SCSP_DSP
+  /* 78: the samples are generated line by line (those due by the end of
+     this line), not the whole frame at its end: the DSP work is spread over
+     the frame (the owner's per-line sound syncs no longer wait for a
+     frame-long block) and register writes take effect at their line. */
+  if (!use_new_scsp)
+  {
+     static u32 gen;              /* samples of this frame generated */
+     static s32 *fbL = NULL, *fbR = NULL;
+     u32 target;
+     if (!fbL)
+     {
+        if (scspsoundgenpos + scspsoundlen > scspsoundbufsize)
+           scspsoundgenpos = 0;
+        if (scspsoundoutleft + scspsoundlen > scspsoundbufsize)
+           scspsoundoutleft -= (scspsoundoutleft + scspsoundlen) - scspsoundbufsize;
+        fbL = (s32 *)&scspchannel[0].data32[scspsoundgenpos];
+        fbR = (s32 *)&scspchannel[1].data32[scspsoundgenpos];
+        memset(fbL, 0, sizeof(u32) * scspsoundlen);
+        memset(fbR, 0, sizeof(u32) * scspsoundlen);
+        gen = 0;
+     }
+     target = ScspInternalVars->scsptiming1 >= scsplines ? scspsoundlen :
+              (u32)((ScspInternalVars->scsptiming1 * scspsoundlen) / scsplines);
+     if (target > gen)
+     {
+        scsp_update(fbL + gen, fbR + gen, target - gen);
+        gen = target;
+     }
+     if (ScspInternalVars->scsptiming1 >= scsplines)
+     {
+        ScspInternalVars->scsptiming1 -= scsplines;
+        ScspInternalVars->scsptiming2 = 0;
+        scspsoundgenpos += scspsoundlen;
+        scspsoundoutleft += scspsoundlen;
+        fbL = fbR = NULL;
+     }
+  }
+  else
+#endif
   if (ScspInternalVars->scsptiming1 >= scsplines)
   {
      s32 *bufL, *bufR;

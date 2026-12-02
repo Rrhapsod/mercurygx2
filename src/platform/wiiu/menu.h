@@ -31,6 +31,13 @@ public:
     // could not; true when the restart is under way (leave the main loop).
     bool install_update(std::string &why);
     void relaunch();
+    // 0.3.1: before main returns (exit by + or through the HOME menu): cancel
+    // the network job and join its thread. A thread still blocked in a socket
+    // call after ~2 s is detached and keeps its stack (the menu object is
+    // never destroyed). Before 0.3.1 the static menu's destructor freed the
+    // stack of a thread the system still listed (terminated, never joined;
+    // every 0.3.0 session runs the update check): the Wii U logo froze.
+    void shutdown();
 
 private:
     ui::Font font_;
@@ -53,7 +60,7 @@ private:
     Job job_=JobCovers;
     OSThread thread_{};
     std::unique_ptr<uint8_t[]> stack_;
-    bool thread_live_=false, https_ready_=false, auto_checked_=false, auto_check_=false, covers_wanted_=false, update_test_=false;
+    bool thread_live_=false, ac_ready_=false, https_ready_=false, auto_checked_=false, auto_check_=false, covers_wanted_=false, update_test_=false;
     std::atomic<int> phase_{0}; // covers: 0 idle, 1 connecting, 2 fetching, 3 finished
     std::string net_error_, paths_covers_, version_, update_target_;
     uint64_t start_ticks_=0;

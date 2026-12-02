@@ -559,6 +559,12 @@ void TitanPutBackHLine(s32 y, u32 color)
 
 #ifdef MERCURYGX2_VG_ASYNC
 /* Same line with the width of an earlier moment (deferred back screen). */
+/* MercuryGX2 78 (VG_SPLIT): the first pixel of a back screen line only (the
+   GPU compositor's C_BACK); the CPU renderer is not used for that image. */
+void TitanPutBackFirst(s32 y, u32 color, int width)
+{
+   tt_context.backscreen[(y * width)].pixel = color;
+}
 void TitanPutBackHLineW(s32 y, u32 color, int width)
 {
    struct PixelData* buffer = &tt_context.backscreen[(y * width)];

@@ -185,7 +185,14 @@ extern "C" int mgx_video_workers_init() {
         /* the owner's priority: the sound worker spins on that core one level
            lower and would starve a lower job; the describe preempts it for
            ~1-2 ms per frame (a sound wait of the owner at most that long) */
+#ifdef MERCURYGX2_VG_SPLIT
+        /* 80: the describe parts (slots 2 and 3) at the owner's priority:
+           they are joined at VBLANK-IN of this frame, the VDP1 lanes (slots 0
+           and 1) only at the next frame change */
+        const int priority=OSGetThreadPriority(owner)+(i==2||i==3?0:1);
+#else
         const int priority=OSGetThreadPriority(owner)+(i==2?0:i==3?2:1); // 76: slot 3 below VDP1
+#endif
 #else
         const int priority=OSGetThreadPriority(owner)+(i==2?2:1);
 #endif

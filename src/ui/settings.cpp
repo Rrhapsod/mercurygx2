@@ -39,6 +39,7 @@ bool Settings::load(const std::string &path) {
         else if(key == "clean_names") clean_names=number(value, clean_names, 1) != 0;
         else if(key == "show_fps") show_fps=number(value, show_fps, 1) != 0;
         else if(key == "touch") touch=number(value, touch, 1) != 0;
+        else if(key == "aspect") aspect=number(value, aspect, 1);
         else if(key == "update_test") update_test=number(value, update_test, 1) != 0;
         else if(key == "last_game") last_game=value;
     }
@@ -54,7 +55,7 @@ bool Settings::save(const std::string &path) const {
     std::fprintf(f, "games_dir=%s\n", games_dir.c_str());
     std::fprintf(f, "screen=%u\nregion=%u\nframeskip=%u\nlog=%u\nview=%u\n", screen, region, frameskip, log ? 1u : 0u, view);
     std::fprintf(f, "clean_names=%u\n", clean_names ? 1u : 0u);
-    std::fprintf(f, "show_fps=%u\ntouch=%u\n", show_fps ? 1u : 0u, touch ? 1u : 0u);
+    std::fprintf(f, "show_fps=%u\ntouch=%u\naspect=%u\n", show_fps ? 1u : 0u, touch ? 1u : 0u, aspect);
     if(update_test) std::fprintf(f, "update_test=1\n");
     std::fprintf(f, "last_game=%s\n", last_game.c_str());
     const bool ok=std::fflush(f) == 0;

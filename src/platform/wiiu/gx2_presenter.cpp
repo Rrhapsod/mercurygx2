@@ -324,6 +324,8 @@ void gpu_presenter_draw_ui(unsigned width,unsigned height) {
     if(h>height) {h=height;w=h*16/9;}
     draw_texture(ui_texture,(width-w)/2,(height-h)/2,w,h);
 }
+namespace {unsigned picture_aspect=0;}
+void gpu_presenter_set_aspect(unsigned aspect) {picture_aspect=aspect?1u:0u;}
 void gpu_presenter_draw(unsigned width,unsigned height,unsigned screen) {
     if(!ready || (!borrowed_frame && !frame.surface.image) || width<32 || height<=32)return;
     screen=screen?1:0;
@@ -350,6 +352,7 @@ void gpu_presenter_draw(unsigned width,unsigned height,unsigned screen) {
 #endif
     unsigned w=width,h=width*3/4;
     if(h>height-footer_h) {h=height-footer_h;w=h*4/3;}
+    if(picture_aspect) {w=width;h=height-footer_h;} /* 0.3.1: 16:9 setting: the whole target (both screens are 16:9) */
     {   const unsigned rect[4]={(width-w)/2,(height-footer_h-h)/2,w,h};
         if(footer_h || !bars_ok[screen] || std::memcmp(rect,bars_rect[screen],sizeof(rect))) {
             WHBGfxClearColor(0,0,0,1);

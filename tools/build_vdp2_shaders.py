@@ -13,6 +13,8 @@ p.add_argument('out', type=Path, help='output header (.h)')
 p.add_argument('--compiler', type=Path, default=root.parent / 'sdk/tools/cafeglsl/glslcompiler')
 p.add_argument('--work', type=Path, help='directory for the generated GLSL/.gsh (default: next to out)')
 p.add_argument('--disasm', action='store_true', help='keep the R600 disassembly (-v) next to each .gsh')
+p.add_argument('--debug-paths', action='store_true', help='keep the AUTOTEST diagnostic outputs (u_dbg); 78: left out of\n'
+               'console builds, they made the layer shader 3.6x larger (22 instead of 10 GPRs)')
 a = p.parse_args()
 work = (a.work or a.out.parent / 'vdp2gpu-shaders').resolve()
 work.mkdir(parents=True, exist_ok=True)
@@ -60,6 +62,10 @@ uvec4 vg_bswap4(uvec4 v) { return (v >> 24u) | ((v >> 8u) & 0xFF00u) | ((v & 0xF
 # Layer passes draw one quad per line row. The vertex shader reads the row
 # (RGBA32 view of the descriptor table, 4 words per texel) once and hands it
 # to the pixel shader as flat varyings; a_pos = (x corner, row, y corner).
+# 78 (row pairs): a line of the layer is stored as a strip 2 texels high and
+# half as wide: pixel i of line r at (i >> 1, 2 * r + (i & 1)). The GPU shades
+# 2x2 quads; a quad 1 row high left half of every 2x2 quad idle (helper
+# pixels). u_size = (target width, height, drawn width / 2, layer).
 def line_vs(vecs, swap):
     return (r"""#version 330
 #define VG_BSWAP 1
@@ -79,7 +85,7 @@ void main() {
    int row = int(a_pos.y);
    int base = (8 * 256 + (int(u_size.w) * 512 + row) * 128) >> 2;
    for (int k = 0; k < %d; ++k) v_ln[k] = VG_TF4(t_desc4, ivec2((base + k) & 255, (base + k) >> 8));
-   v_pix = vec2(a_pos.x * u_size.z, float(row) + a_pos.z);
+   v_pix = vec2(a_pos.x * u_size.z, 2.0 * (float(row) + a_pos.z));
    gl_Position = vec4(v_pix.x / u_size.x * 2.0 - 1.0, 1.0 - v_pix.y / u_size.y * 2.0, 0.0, 1.0);
 }
 """ % (vecs, vecs)
@@ -120,36 +126,41 @@ uvec4 g_ln[%d];
 in vec2 v_pix;
 layout(location = 0) out uvec4 o_px;
 """ % (vecs, vecs, vecs, vecs - 1), r"""
+#ifdef VG_DEBUG_PATHS
 uniform ivec4 u_dbg;
+#endif
 void main() {
    for (int k = 0; k < %d; ++k) g_ln[k] = v_ln[k];
+   /* row pairs: the Saturn pixel (column, line) of this texel */
+   vec2 lpix = vec2(float(2 * int(floor(v_pix.x)) + (int(floor(v_pix.y)) & 1)) + 0.5, floor(v_pix.y * 0.5) + 0.5);
+#ifdef VG_DEBUG_PATHS
    if (u_dbg.x == 20) { /* AUTOTEST: x after zoom/mask (R), line Y (G), line j (B) */
-      int i = int(floor(v_pix.x));
+      int i = int(floor(lpix.x));
       int m = HDI(H_MOSX);
       int x = zoom_coord(HDI(H_X), udiv(i, m) * m, LNI(L_ZOOMK)) & HDI(H_XMASK);
       o_px = uvec4(uint(x & 255) | (uint(LNI(L_Y) & 255) << 8u) | (uint(LNI(L_J) & 255) << 16u), 1u, 0u, 0u);
       return;
    }
    if (u_dbg.x == 23) { /* line word (band k: vec4 k, rows 0-55 .x, 56-111 .y, 112-167 .z, 168- .w) */
-      int k = udiv(int(floor(v_pix.x)), 32);
-      int c = udiv(int(floor(v_pix.y)), 56);
+      int k = udiv(int(floor(lpix.x)), 32);
+      int c = udiv(int(floor(lpix.y)), 56);
       uvec4 w4 = g_ln[k < %d ? k : 0];
       uint v = c == 0 ? w4.x : c == 1 ? w4.y : c == 2 ? w4.z : w4.w;
       o_px = uvec4((v & 0xFFu) | (((v >> 8u) & 0xFFu) << 8u) | (((v >> 16u) & 0xFFu) << 16u), 1u, 0u, 0u);
       return;
    }
    if (u_dbg.x == 39) { /* raw VRAM word (i + 1024 * (row & 127)), low 24 bits */
-      uint v = VRAM_W(int(floor(v_pix.x)) + 1024 * (int(floor(v_pix.y)) & 127));
+      uint v = VRAM_W(int(floor(lpix.x)) + 1024 * (int(floor(lpix.y)) & 127));
       o_px = uvec4(v & 0xFFFFFFu, 1u, 0u, 0u);
       return;
    }
    if (u_dbg.x == 40) { /* raw VRAM word, high 8 bits */
-      uint v = VRAM_W(int(floor(v_pix.x)) + 1024 * (int(floor(v_pix.y)) & 127));
+      uint v = VRAM_W(int(floor(lpix.x)) + 1024 * (int(floor(lpix.y)) & 127));
       o_px = uvec4(v >> 24u, 1u, 0u, 0u);
       return;
    }
    if (u_dbg.x == 43) { /* plane table: constant-index selection vs dynamic read, band n = x / 40 */
-      int n = udiv(int(floor(v_pix.x)), 40) & 15;
+      int n = udiv(int(floor(lpix.x)), 40) & 15;
       int k = 18 + n;
       int a = plane_line(n);
       int b = int(g_ln[k >> 2][k & 3]);
@@ -157,22 +168,22 @@ void main() {
       return;
    }
    if (u_dbg.x == 44) { /* plane_line(n) value, band n = x / 40 */
-      int n = udiv(int(floor(v_pix.x)), 40) & 15;
+      int n = udiv(int(floor(lpix.x)), 40) & 15;
       o_px = uvec4(uint(plane_line(n)) & 0xFFFFFFu, 1u, 0u, 0u);
       return;
    }
    if (u_dbg.x == 41) { /* scroll_trace of pixel x=20 of this row, stage = x / 80 */
-      uint v = scroll_trace(20, udiv(int(floor(v_pix.x)), 80));
+      uint v = scroll_trace(20, udiv(int(floor(lpix.x)), 80));
       o_px = uvec4(v & 0xFFFFFFu, 1u, 0u, 0u);
       return;
    }
    if (u_dbg.x == 38) { /* scroll_trace, stage = row / 28 */
-      uint v = scroll_trace(int(floor(v_pix.x)), udiv(int(floor(v_pix.y)), 28));
+      uint v = scroll_trace(int(floor(lpix.x)), udiv(int(floor(lpix.y)), 28));
       o_px = uvec4(v & 0xFFFFFFu, 1u, 0u, 0u);
       return;
    }
    if (u_dbg.x == 24) { /* alpha-related header fields in 32-pixel bands */
-      int band = udiv(int(floor(v_pix.x)), 32);
+      int band = udiv(int(floor(lpix.x)), 32);
       int v = band == 0 ? HDI(H_KIND) : band == 1 ? HDI(H_ALPHA) : band == 2 ? HDI(H_SCMODE) : band == 3 ? HDI(H_SPECIALCODE) :
               band == 4 ? HDI(H_CCWCTL) : band == 5 ? HDI(H_R_SIMPLE) : band == 6 ? HDI(H_SCFUNC) : band == 7 ? HDI(H_ISBITMAP) :
               band == 8 ? HDI(H_COLORNUMBER) : HDI(H_PRIORITY);
@@ -180,7 +191,7 @@ void main() {
       return;
    }
    if (u_dbg.x == 22) { /* fields in 32-pixel bands: value bytes in R,G,B */
-      int band = udiv(int(floor(v_pix.x)), 32);
+      int band = udiv(int(floor(lpix.x)), 32);
       int v = band == 0 ? HDI(H_PPW_BITS) : band == 1 ? HDI(H_PPH_BITS) : band == 2 ? HDI(H_PAGEWH_BITS) : band == 3 ? HDI(H_PLANEW_BITS) :
               band == 4 ? HDI(H_MAPWH) : band == 5 ? HDI(H_PDS_BITS) : band == 6 ? HDI(H_SUPP) : band == 7 ? HDI(H_PATTERNWH) :
               band == 8 ? LNI(L_PLANETBL) : LNI(L_PLANETBL + 1);
@@ -191,7 +202,8 @@ void main() {
       o_px = uvec4(uint(HDI(H_X) & 255) | (uint((LNI(L_ZOOMK) >> 8) & 255) << 8u) | (uint((LNI(L_PLANETBL) >> 8) & 255) << 16u), 1u, 0u, 0u);
       return;
    }
-   Pix p = %s(int(floor(v_pix.x)));
+#endif
+   Pix p = %s;
    o_px = p.ok ? uvec4(p.pixel, p.attr, 0u, 0u) : uvec4(0u);
 }
 """ % (vecs, vecs, call)
@@ -229,7 +241,10 @@ void main() {
 # word its pixel code reads must be below 4 * vecs (LN clamps to the last
 # vector). 76: sprites read L_SP_PRIO / L_SP_CCT (words 18-33) -> 9.
 LINE_VECS = {'layer': 9, 'rot': 23, 'sprite': 9}
-CALLS = {'layer': 'scroll_pixel', 'rot': 'rot_pixel', 'sprite': 'sprite_pixel'}
+# 78: a hi-res rotation layer is drawn at half width (H_C_HALF): texel k holds
+# pixels 2k and 2k + 1, which rot_pixel draws the same (it uses ox >> 1).
+CALLS = {'layer': 'scroll_pixel(int(floor(lpix.x)))', 'rot': 'rot_pixel(int(floor(lpix.x)) << (HDI(H_HIRES) != 0 ? 1 : 0))',
+         'sprite': 'sprite_pixel(int(floor(lpix.x)))'}
 
 COMPOSE_PS_HEAD = r"""
 #define LN(k) 0u
@@ -242,12 +257,17 @@ uniform usampler2D t_l3;
 uniform usampler2D t_l4;
 uniform usampler2D t_l5;
 in vec2 v_pix;
+#ifdef VG_DEBUG_PATHS
 uniform ivec4 u_dbg;
+#endif
 layout(location = 0) out vec4 o_color;
+/* 78 row pairs: texel of layer pixel (x, row) */
+ivec2 lt(ivec2 p) { return ivec2(p.x >> 1, 2 * p.y + (p.x & 1)); }
+#ifdef VG_DEBUG_PATHS
 /* AUTOTEST diagnostics (u_dbg.x = 1): vertical bands, each testing one link */
 vec4 debug_bands(ivec2 q) {
    int band = udiv(q.x, 40);
-   ivec2 at = ivec2(q.x, q.y >> 1);
+   ivec2 at = lt(ivec2(q.x, q.y >> 1));
    if (band == 0) return vec4(1.0, 0.0, 0.0, 1.0);                                   /* compose + present */
    if (band == 1) return HDI(H_VDP2W) == 320 || HDI(H_VDP2W) == 352 ? vec4(0.0, 1.0, 0.0, 1.0) : vec4(1.0, 0.0, 1.0, 1.0); /* uniforms */
    if (band == 2) return HDI(H_C_VALID) == 1 ? vec4(0.0, 1.0, 0.0, 1.0) : vec4(1.0, 0.0, 1.0, 1.0);
@@ -259,16 +279,18 @@ vec4 debug_bands(ivec2 q) {
    if (band == 8) { uint p = texelFetch(t_l2, at, 0).r | texelFetch(t_l1, at, 0).r | texelFetch(t_l0, at, 0).r | texelFetch(t_l4, at, 0).r; return vec4(float(p & 0xFFu), float((p >> 8u) & 0xFFu), float((p >> 16u) & 0xFFu), 255.0) / 255.0; }
    return vec4(0.0, 0.0, 0.0, 1.0);
 }
+#endif
 void main() {
    ivec2 q = ivec2(floor(v_pix));
+#ifdef VG_DEBUG_PATHS
    if (u_dbg.x == 1) { o_color = debug_bands(q); return; }
    if (u_dbg.x == 17) { /* NBG0 (layer 3) pixel of each 8x8 block's top-left, replicated over the block */
-      uvec2 v = texelFetch(t_l3, ivec2(q.x & ~7, q.y & ~7), 0).rg;
+      uvec2 v = texelFetch(t_l3, lt(ivec2(q.x & ~7, q.y & ~7)), 0).rg;
       o_color = vec4(float(v.x & 0xFFu), float((v.x >> 8u) & 0xFFu), float((v.x >> 16u) & 0xFFu), 255.0) / 255.0;
       return;
    }
    if (u_dbg.x == 16) { /* RBG0 alpha byte (R), blend*64+simpl*32+RBG0 prio (G), NBG1 prio*32 + its alpha>>2 (B) */
-      ivec2 a1 = ivec2(q.x, q.y);
+      ivec2 a1 = lt(ivec2(q.x, q.y));
       uvec2 r = texelFetch(t_l4, a1, 0).rg;
       uvec2 n = texelFetch(t_l2, a1, 0).rg;
       o_color = vec4(float(r.x >> 24u), float(uint(HDI(H_C_BLEND)) * 64u + uint(HDI(H_C_SIMPL)) * 32u + (r.y & 7u)),
@@ -276,28 +298,36 @@ void main() {
       return;
    }
    if (u_dbg.x >= 10 && u_dbg.x <= 15) { /* one layer: its pixel, magenta where it has none */
-      ivec2 at1 = ivec2(q.x, q.y);
+      ivec2 at1 = lt(ivec2(q.x, q.y));
       uvec2 v = u_dbg.x == 10 ? texelFetch(t_l0, at1, 0).rg : u_dbg.x == 11 ? texelFetch(t_l1, at1, 0).rg : u_dbg.x == 12 ? texelFetch(t_l2, at1, 0).rg :
                 u_dbg.x == 13 ? texelFetch(t_l3, at1, 0).rg : u_dbg.x == 14 ? texelFetch(t_l4, at1, 0).rg : texelFetch(t_l5, at1, 0).rg;
       o_color = (v.y & 0xFFu) == 0u ? vec4(1.0, 0.0, 1.0, 1.0) : vec4(float(v.x & 0xFFu), float((v.x >> 8u) & 0xFFu), float((v.x >> 16u) & 0xFFu), 255.0) / 255.0;
       return;
    }
+#endif
    int first = HDI(H_C_ILLINE);
    int inc = HDI(H_C_ILINC);
-   if (q.y < first || ((q.y - first) & (inc - 1)) != 0) discard; /* inc is 1 or 2 */
-   int row = HDI(H_C_LAYERY) + ((q.y - first) >> (inc - 1));
-   ivec2 at = ivec2(q.x, row);
-   uvec2 v0 = texelFetch(t_l0, at, 0).rg;
-   uvec2 v1 = texelFetch(t_l1, at, 0).rg;
-   uvec2 v2 = texelFetch(t_l2, at, 0).rg;
-   uvec2 v3 = texelFetch(t_l3, at, 0).rg;
-   uvec2 v4 = texelFetch(t_l4, at, 0).rg;
-   uvec2 v5 = texelFetch(t_l5, at, 0).rg;
+   int dy = q.y;  /* display line */
+   int row;
+   if (HDI(H_C_BOB) != 0) { /* 80: output row y = this field's line y (display line first + 2y) */
+      dy = first + 2 * q.y;
+      row = HDI(H_C_LAYERY) + q.y;
+   } else {
+      if (q.y < first || ((q.y - first) & (inc - 1)) != 0) discard; /* inc is 1 or 2 */
+      row = HDI(H_C_LAYERY) + ((q.y - first) >> (inc - 1));
+   }
+   int hf = HDI(H_C_HALF);
+   uvec2 v0 = texelFetch(t_l0, lt(ivec2(q.x >> (hf & 1), row)), 0).rg;
+   uvec2 v1 = texelFetch(t_l1, lt(ivec2(q.x >> ((hf >> 1) & 1), row)), 0).rg;
+   uvec2 v2 = texelFetch(t_l2, lt(ivec2(q.x >> ((hf >> 2) & 1), row)), 0).rg;
+   uvec2 v3 = texelFetch(t_l3, lt(ivec2(q.x >> ((hf >> 3) & 1), row)), 0).rg;
+   uvec2 v4 = texelFetch(t_l4, lt(ivec2(q.x >> ((hf >> 4) & 1), row)), 0).rg;
+   uvec2 v5 = texelFetch(t_l5, lt(ivec2(q.x >> ((hf >> 5) & 1), row)), 0).rg;
    uint lp[6];
    uint la[6];
    lp[0] = v0.x; la[0] = v0.y; lp[1] = v1.x; la[1] = v1.y; lp[2] = v2.x; la[2] = v2.y;
    lp[3] = v3.x; la[3] = v3.y; lp[4] = v4.x; la[4] = v4.y; lp[5] = v5.x; la[5] = v5.y;
-   uint v = compose_pixel(q.y, row, lp, la);
+   uint v = compose_pixel(dy, row, lp, la);
    o_color = vec4(float(v & 0xFFu), float((v >> 8u) & 0xFFu), float((v >> 16u) & 0xFFu), float(v >> 24u)) / 255.0;
 }
 """
@@ -393,6 +423,7 @@ pairs = {}
 # and _swap (the shader swaps the bytes of every table word).
 for suffix, swap in (('', False), ('_swap', True)):
     pre = PRELUDE.replace('#version 330\n', '#version 330\n#define VG_BSWAP 1\n', 1) if swap else PRELUDE
+    if a.debug_paths: pre = pre.replace('#version 330\n', '#version 330\n#define VG_DEBUG_PATHS 1\n', 1)
     for name, vecs in LINE_VECS.items():
         head, main = line_ps(vecs, CALLS[name])
         pairs[name + suffix] = (line_vs(vecs, swap), pre + lay + head + pixel + main)

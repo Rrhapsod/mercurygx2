@@ -24,6 +24,8 @@ struct Text {
     const char *upd_check, *upd_checking, *upd_latest, *upd_available, *upd_downloading, *upd_ready, *upd_fail, *upd_installing;
     const char *upd_notice;
     const char *s_fps, *s_fps_d, *s_touch, *s_touch_d;
+    // 0.3.1
+    const char *s_aspect, *s_aspect_d, *a43, *a169, *usb_drive;
 };
 
 inline const Text &text(Lang l) {
@@ -31,8 +33,8 @@ inline const Text &text(Lang l) {
         "Emulador de Sega Saturn para Wii U", "Jogos", "Configurações", "Jogar", "Visualização", "Sair", "Voltar",
         "Mudar", "Abrir", "Usar esta pasta", "Pasta acima",
         "Carrossel", "Grade", "Lista", "Procurando jogos…", "Nenhum jogo encontrado em",
-        "Coloque os jogos (.cue + .bin) nessa pasta ou escolha outra em Configurações.",
-        "Bem-vindo ao MercuryGX2", "Primeiro, escolha a pasta onde estão seus jogos (.cue + .bin).",
+        "Coloque os jogos (.cue + .bin, .chd ou .iso) nessa pasta ou escolha outra em Configurações.",
+        "Bem-vindo ao MercuryGX2", "Primeiro, escolha a pasta onde estão seus jogos (.cue + .bin, .chd ou .iso).",
         "Escolha a pasta dos jogos",
         "1 jogo nesta pasta", "%u jogos nesta pasta",
         "A: abrir   Y: usar esta pasta   B: pasta acima", "Cartão SD",
@@ -61,13 +63,15 @@ inline const Text &text(Lang l) {
         "%s baixada: A para instalar e reiniciar", "Falhou: %s", "Instalando…",
         "Nova versão %s disponível em Configurações",
         "Contador de FPS", "Mostra os quadros por segundo no canto da imagem do jogo.",
-        "Tela de toque", "Desligada, tocar na tela do GamePad não faz nada (nem abre a pausa no jogo)."};
+        "Tela de toque", "Desligada, tocar na tela do GamePad não faz nada (nem abre a pausa no jogo).",
+        "Formato da imagem", "4:3 é o formato do Saturn. 16:9 estica a imagem para ocupar a tela inteira (tudo fica mais largo).",
+        "4:3", "16:9 (esticado)", "Pendrive USB"};
     static const Text en{
         "Sega Saturn emulator for Wii U", "Games", "Settings", "Play", "View", "Exit", "Back",
         "Change", "Open", "Use this folder", "Parent folder",
         "Carousel", "Grid", "List", "Looking for games…", "No games found in",
-        "Put your games (.cue + .bin) in this folder or choose another one in Settings.",
-        "Welcome to MercuryGX2", "First, choose the folder with your games (.cue + .bin).",
+        "Put your games (.cue + .bin, .chd or .iso) in this folder or choose another one in Settings.",
+        "Welcome to MercuryGX2", "First, choose the folder with your games (.cue + .bin, .chd or .iso).",
         "Choose the games folder",
         "1 game in this folder", "%u games in this folder",
         "A: open   Y: use this folder   B: parent folder", "SD card",
@@ -96,7 +100,9 @@ inline const Text &text(Lang l) {
         "%s downloaded: A to install and restart", "Failed: %s", "Installing…",
         "New version %s available in Settings",
         "FPS counter", "Shows the frames per second in a corner of the game picture.",
-        "Touch screen", "When off, touching the GamePad screen does nothing (it does not open the pause in a game)."};
+        "Touch screen", "When off, touching the GamePad screen does nothing (it does not open the pause in a game).",
+        "Picture shape", "4:3 is the Saturn's shape. 16:9 stretches the picture over the whole screen (everything looks wider).",
+        "4:3", "16:9 (stretched)", "USB drive"};
     return l == Lang::Pt ? pt : en;
 }
 

@@ -13,6 +13,7 @@ void gpu_presenter_complete(); // Only after WHBGfxFinishRender has joined.
 // screen: 0 TV, 1 GamePad (79: the buffer is cleared only when the area around
 // the picture may not be black any more).
 void gpu_presenter_draw(unsigned width,unsigned height,unsigned screen=0);
+void gpu_presenter_set_aspect(unsigned aspect); /* 0.3.1: 0 4:3, 1 16:9 (stretched over the target) */
 // 79: something else drew into the TV/GamePad buffers (menu, blank screen).
 void gpu_presenter_bars_dirty();
 // 0.3.0: characters of the FPS text in the footer texture, drawn over the picture's corner (0: none).

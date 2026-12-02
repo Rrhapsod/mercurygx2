@@ -504,6 +504,26 @@ void Vdp2VBlankOUT(void) {
 
    VIDCore->Vdp2DrawStart();
 
+#ifdef MERCURYGX2_VDP1_DRAW_ON_SWAP
+   /* MercuryGX2 77: automatic plot (PTMR=2) draws only after a frame
+    * change, as Mednafen's VDP1 ("Start drawing (but only if we swapped the
+    * frame)"). With manual frame change and no change requested, upstream
+    * drew the list again every frame into the hidden buffer while the game
+    * replaced its textures (Resident Evil camera changes showed it). */
+   {
+      extern int mercury_vdp1_swapped;
+#if !defined(__WIIU__)
+      static int rule = -1; /* tests: MGX_VDP1_DRAW_ON_SWAP=0 restores the upstream rule */
+      if (rule < 0) { const char *e = getenv("MGX_VDP1_DRAW_ON_SWAP"); rule = !(e && *e == '0'); }
+      const int draw = Vdp1Regs->PTMR == 2 && (mercury_vdp1_swapped || !rule);
+#else
+      const int draw = Vdp1Regs->PTMR == 2 && mercury_vdp1_swapped;
+#endif
+      if (draw) mercury_vdp1_swapped = 0;
+      if (Vdp2Regs->TVMD & 0x8000) { VIDCore->Vdp2DrawScreens(); if (draw) Vdp1Draw(); }
+      else { VIDCore->Vdp2DispOff(); if (draw) Vdp1Draw(); }
+   }
+#else
    if (Vdp2Regs->TVMD & 0x8000) {
       VIDCore->Vdp2DrawScreens();
       if (Vdp1Regs->PTMR == 2) Vdp1Draw();
@@ -513,6 +533,7 @@ void Vdp2VBlankOUT(void) {
       VIDCore->Vdp2DispOff();
       if (Vdp1Regs->PTMR == 2) Vdp1Draw();
    }
+#endif
 
    FPSDisplay();
    if ((Vdp1Regs->FBCR & 2) && (Vdp1Regs->TVMR & 8))
@@ -684,8 +705,21 @@ void FASTCALL Vdp2WriteByte(u32 addr, UNUSED u8 val) {
 
 //////////////////////////////////////////////////////////////////////////////
 
+#ifdef MERCURYGX2_VDP2_REGLOG
+/* Test-only (PPC replay): VDP2 register writes in frames MGX_VDP2_REGLOG=a:b */
+#include <stdio.h>
+extern unsigned long long mercury_saturn_frames(void);
+static void MgxVdp2RegLog(u32 addr, u16 val) {
+   static long a = -2, b = -1;
+   if (a == -2) { const char *e = getenv("MGX_VDP2_REGLOG"); a = -1; if (e) sscanf(e, "%ld:%ld", &a, &b); }
+   { const long f = (long)mercury_saturn_frames(); if (f >= a && f <= b) fprintf(stderr, "V2W f=%ld line=%d a=%03x v=%04x\n", f, (int)yabsys.LineCount, (unsigned)addr, (unsigned)val); }
+}
+#endif
 void FASTCALL Vdp2WriteWord(u32 addr, u16 val) {
    addr &= 0x1FF;
+#ifdef MERCURYGX2_VDP2_REGLOG
+   MgxVdp2RegLog(addr, val);
+#endif
 #ifdef MERCURYGX2_VDP2_BYTE_WRITE
    mercury_vdp2_written[addr >> 1] = val;
 #endif

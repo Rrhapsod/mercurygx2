@@ -11,7 +11,18 @@
  * the fast write path, plus a bitmap of block starts for seta_invalidate.
  * Same blocks invalidated as with the page map: a block that intersects a
  * written range counts in every unit it covers. */
+#ifdef MERCURYGX2_SETA_CODE_FINE
+/* 0.3.1 (candidate 83): 8-byte units. Marvel Super Heroes vs. Street Fighter
+ * keeps hot work variables next to its code: ~4,000 stores per fight frame
+ * hit a 32-byte unit with compiled code (never the code bytes themselves)
+ * and went through C and seta_invalidate. jit_code.S uses the same shift. */
+#ifdef MERCURYGX2_SLAVE_CORE
+#error SETA_CODE_FINE: slave_spec.inc indexes seta_executable in 32-byte units
+#endif
+#define SETA_UNIT_SHIFT 3
+#else
 #define SETA_UNIT_SHIFT 5
+#endif
 #else
 #define SETA_UNIT_SHIFT 8
 #endif
@@ -318,6 +329,18 @@ void seta_invalidate(u32 a,unsigned bytes) {
   off+=n;
  }
 }
+#ifdef MGX_SETA_WRITE_UNITS
+static u32 code_mask(u32 a) {
+ const u32 p=physical(a);u32 m=0;
+ if((a>>24)!=0x06 && (a>>24)!=0x26 && (a>>24)!=0x20 && (a>>24)!=0x00)return 0;
+ for(s32 o=-260;o<32;o+=2) {
+  const u32 q=(p&~0xfffffu)|((p+(u32)o)&0xfffffu),i=q>>1;
+  if(!lengths[i])continue;
+  for(s32 b=o;b<o+(s32)lengths[i];++b)if(b>=0 && b<32)m|=1u<<b;
+ }
+ return m;
+}
+#endif
 int seta_run(SH2 *cpu,unsigned cycles) {
  if(!rx_base || !cpu || !cycles || cycles>0x100000 || stats.faults)return 0;
  sh_ctx=cpu;sh2_DrcExec(cpu,cycles);sh_ctx=0;return !stats.faults;
@@ -342,7 +365,33 @@ static u32 read_value(u32 a,unsigned n) {
 #endif
  u32 v=0;if((a&(n-1)) || !bus.read(bus.opaque,a,n,&v)) {stats.fault_address=a;fail();}return v;
 }
+#ifdef MGX_SETA_WRITE_UNITS
+/* Test builds only: C-path writes by 32-byte unit while mgx_seta_hist_on
+ * (set by a test runner), with the invalidations they caused. */
+int mgx_seta_hist_on;
+static struct {u32 a,bytes;unsigned long long n,inv;} wu[4096];
+static u32 code_mask(u32 a); /* bytes of the unit at a covered by compiled blocks */
+int mgx_seta_write_units(int k,u32 *a,unsigned long long *n,unsigned long long *inv,u32 *bytes,u32 *code) {
+ if(k<0 || k>=4096 || !wu[k].n)return 0;
+ *a=wu[k].a;*n=wu[k].n;*inv=wu[k].inv;*bytes=wu[k].bytes;*code=code_mask(wu[k].a);return 1;
+}
+static void wu_note(u32 a,unsigned size,u32 inv) {
+ const u32 m=(size==4?0xFu:size==2?0x3u:0x1u)<<(a&31);a&=~31u;unsigned h=(a*2654435761u)>>20;
+ for(unsigned p=0;p<4096;++p) {unsigned i=(h+p)&4095;if(wu[i].n && wu[i].a!=a)continue;wu[i].a=a;++wu[i].n;wu[i].inv+=inv;wu[i].bytes|=m;return;}
+}
+static unsigned long long ru_pages[1u<<12];
+static u32 ru_last[1u<<12];
+int mgx_seta_read_pages(int k,u32 *a,unsigned long long *n) {if(k<0 || k>=4096 || !ru_pages[k])return 0;*a=ru_last[k];*n=ru_pages[k];return 1;}
+#define RU_NOTE(a) if(mgx_seta_hist_on) {const unsigned k=(((a)>>24)<<4|(((a)>>12)&15))&4095;++ru_pages[k];ru_last[k]=(a);}
+#define WU_BEGIN const u32 wu_inv0=stats.invalidations;
+#define WU_END(a) if(mgx_seta_hist_on)wu_note(a,n,stats.invalidations-wu_inv0);
+#else
+#define RU_NOTE(a)
+#define WU_BEGIN
+#define WU_END(a)
+#endif
 static void write_value(u32 a,unsigned n,u32 v) {
+ WU_BEGIN
 #ifdef MERCURYGX2_SLAVE_CORE
  seta_mark_write(a);
 #endif
@@ -352,11 +401,11 @@ static void write_value(u32 a,unsigned n,u32 v) {
 #ifdef MERCURYGX2_FAST_RAM
  if(!(a&(n-1))) {
   u8 *p=seta_ram_pointer(&ram,a,1);
-  if(p) {seta_ram_write(p,n,v);seta_invalidate(a,n);return;}
+  if(p) {seta_ram_write(p,n,v);seta_invalidate(a,n);WU_END(a) return;}
  }
 #endif
  if((a&(n-1)) || !bus.write(bus.opaque,a,n,v)) {stats.fault_address=a;fail();return;}
- seta_invalidate(a,n);
+ seta_invalidate(a,n);WU_END(a)
 }
 #ifdef MERCURYGX2_SETA_FASTPATH
 #ifndef MERCURYGX2_FAST_RAM
@@ -370,17 +419,17 @@ static void write_value(u32 a,unsigned n,u32 v) {
  * precisely the case in which read_value finds no RAM view and asks the bus,
  * so the hook (the same bus read, fewer layers) returns the same value. */
 void seta_fastpath_device_reads(u8 (*r8)(u32),u16 (*r16)(u32),u32 (*r32)(u32)) {device_read8=r8;device_read16=r16;device_read32=r32;}
-u8 seta_slow_read8(u32 a) {++slow_reads;
+u8 seta_slow_read8(u32 a) {++slow_reads;RU_NOTE(a);
 #ifdef MERCURYGX2_SETA_DCACHE
  if(dc_read && !(a&0))return (u8)dc_read(a,1);
 #endif
  return device_read8?device_read8(a):(u8)read_value(a,1);}
-u16 seta_slow_read16(u32 a) {++slow_reads;
+u16 seta_slow_read16(u32 a) {++slow_reads;RU_NOTE(a);
 #ifdef MERCURYGX2_SETA_DCACHE
  if(dc_read && !(a&1))return (u16)dc_read(a,2);
 #endif
  return device_read16 && !(a&1)?device_read16(a):(u16)read_value(a,2);}
-u32 seta_slow_read32(u32 a) {++slow_reads;
+u32 seta_slow_read32(u32 a) {++slow_reads;RU_NOTE(a);
 #ifdef MERCURYGX2_SETA_DCACHE
  if(dc_read && !(a&3))return (u32)dc_read(a,4);
 #endif

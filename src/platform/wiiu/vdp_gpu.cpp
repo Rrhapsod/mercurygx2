@@ -362,7 +362,20 @@ extern "C" const uint8_t *mgx_vdp_gpu_finish(unsigned *stride) {
     batch=false;++stats.batches;stats.quads+=quads;
     *stride=readback.pitch*4;return static_cast<const uint8_t *>(read_image);
 }
+/* 78: the app is leaving after ProcUI took the GPU away (HOME -> Close with
+   a game running). The release callbacks already joined everything this
+   file submitted (GX2DrawDone); any further GX2 wait or command (join,
+   context switch) can block forever without the foreground. */
+static bool gpu_released=false;
+extern "C" void mgx_vdp_gpu_foreground_lost() {gpu_released=true;}
 extern "C" void mgx_vdp_gpu_abort() {
+    if(gpu_released) {
+        batch=false;
+#ifdef MERCURYGX2_GPU_PIPELINE
+        pipeline_pending=false;
+#endif
+        return;
+    }
     bool needs_join=batch;
 #ifdef MERCURYGX2_GPU_PIPELINE
     needs_join=needs_join || pipeline_pending;
@@ -375,7 +388,8 @@ extern "C" void mgx_vdp_gpu_shutdown() {
     if(batch)return; // Keep allocations alive if the GPU cannot be joined.
     // coreinit/GX2 retains the current context for later register writes.
     // Restore a live libwhb context before freeing the offscreen shadow state.
-    if(context)GX2SetContextState(WHBGfxGetTVContextState());
+    if(context && !gpu_released)GX2SetContextState(WHBGfxGetTVContextState());
+    if(gpu_released)context=nullptr; /* GX2 may still point at it; the process ends */
 #ifdef MERCURYGX2_GPU_COMPOSITOR
     compositor_shutdown();
 #endif

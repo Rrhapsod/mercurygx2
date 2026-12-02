@@ -210,3 +210,40 @@ void storage_shutdown() {
     if (logfile) { std::fclose(logfile); logfile = nullptr; }
 }
 }
+#ifdef MERCURYGX2_USB_FAT
+#include <fat.h>
+#include <mocha/mocha.h>
+#include <mocha/disc_interface.h>
+#include <sys/iosupport.h>
+namespace mercury {
+namespace {
+bool usb_attempted,usb_library,usb_mounted;
+const char *usb_status="not attempted";
+}
+const char *storage_usb_mount() {
+    if(usb_attempted)return usb_mounted?"usb:/":nullptr;
+    usb_attempted=true;
+    /* fatMount takes an existing name as success: never claim a device a
+       loader or plugin already registered. */
+    if(FindDevice("usb:")>=0) {usb_status="usb: already owned by another driver";return nullptr;}
+    if(Mocha_InitLibrary()!=MOCHA_RESULT_SUCCESS) {usb_status="Mocha unavailable";return nullptr;}
+    usb_library=true;
+    /* first valid FAT partition, 4 cache pages of 64 sectors (128 KiB);
+       never fatInitDefault: it would also try to take the SD card */
+    usb_mounted=fatMount("usb",&Mocha_usb_disc_interface,0,4,64);
+    if(!usb_mounted) {
+        usb_status="no FAT32 USB drive";
+        Mocha_usb_disc_interface.shutdown(); /* fatMount can fail after opening the device */
+        Mocha_DeInitLibrary();usb_library=false;
+        return nullptr;
+    }
+    usb_status="mounted";
+    return "usb:/";
+}
+const char *storage_usb_status() {return usb_status;}
+void storage_usb_unmount() {
+    if(usb_mounted) {fatUnmount("usb:");Mocha_usb_disc_interface.shutdown();usb_mounted=false;usb_status="unmounted";}
+    if(usb_library) {Mocha_DeInitLibrary();usb_library=false;}
+}
+} // namespace mercury
+#endif

@@ -112,6 +112,10 @@
 #define H_C_ORDER 62    /* 5 words: simplified mode, layers with priority > 0 in
                            visiting order (priority, then layer, descending) */
 #define H_C_NORDER 67   /* number of valid H_C_ORDER words */
+#define H_C_HALF 68     /* 78, set by the GPU backend: bit L = layer L drawn at half width (hi-res
+                           rotation: pixels 2k and 2k+1 are the same, rot_pixel uses ox >> 1) */
+#define H_C_BOB 69      /* 80, set by the GPU backend: double-density interlace shown as its
+                           current field only (rows 0.. of the output, display line first + 2y) */
 
 /* ---- line rows ---- */
 #define L_ENABLE 0

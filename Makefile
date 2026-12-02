@@ -46,6 +46,38 @@ SOUND_STEAL ?= 0
 DSP_DMA_REGS ?= 0
 VDP2_BYTE_WRITE ?= 0
 SPRITE_LINE_PRIO ?= 0
+VDP1_LANES ?= 0
+VDP1_DRAW_ON_SWAP ?= 0
+CD_SEEK_FAD ?= 0
+# 78: SCSP sound-CPU interrupt line from SCIPD & SCIEB at every change (Mednafen)
+SCSP_IRQ_LEVEL ?= 0
+# 78: SCSP DSP program, effect sends and CD audio through EXTS/EFSDL, master volume (Mednafen mix)
+SCSP_DSP ?= 0
+# 78: VDP2 describe in two parts on cores 0 and 2; back screen first pixel only for the GPU
+VG_SPLIT ?= 0
+# 80: sound trace (new key-ons, SH-2 command writes, slots) in the log at each MENU pause
+SCSP_TRACE ?= 0
+# 80: SCSP register file in Saturn byte order on big-endian hosts (byte reads of slot registers; Rayman sound effects)
+SCSP_REG_BE ?= 0
+# 80: SH-2 wait states of device accesses charged by the Seta CPU (interpreter's cache-through table)
+SETA_WAITS ?= 0
+# 80: POLL_LOOPS also folds wait loops that count their turns in a register (delay-slot add)
+POLL_COUNT ?= 0
+# 81: VDP1 draws in flight joined at a frame change only (not at every VBLANK)
+VDP1_SWAP_JOIN ?= 0
+# 81: VDP2 packet and VDP1 state written to logs/pause-N-*.bin at each MENU pause (diagnosis)
+PAUSE_DUMP ?= 0
+# 0.3.1: CHD disc images (third_party/libretro-common rchd reader, MIT)
+DISC_CHD ?= 0
+# 0.3.1: FAT32 USB drive (games) through libfat + libmocha. Needs an SDK
+# profile that has them (r51-wut1.9.1-sdl2.32.7-usb-20261028).
+USB_FAT ?= 0
+# 0.3.1: compiled-code map in 8-byte units (stores next to code stay on the fast path)
+SETA_CODE_FINE ?= 0
+# 0.3.1: diagnostic log: periodic samples of the code the emulation core runs (pc_sampler.cpp)
+PC_SAMPLE ?= 0
+# 0.3.1: IDLE_LOOPS also folds wait loops that store (same values every pass)
+IDLE_WRITES ?= 0
 SOUND_DIRECT ?= 0
 VDP1_ASYNC ?= 0
 VDP1_DIRTY ?= 0
@@ -391,6 +423,21 @@ endif
 ifneq ($(filter 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 35 36 37 38,$(BIOS_PROBE)),)
 SOURCES += src/diagnostics/boot_selection.cpp
 OBJECTS_EXTRA += $(BUILD)/src/core/integration/disc_image.o
+ifeq ($(DISC_CHD),1)
+CHD_OPT ?= -O2
+CHD_FLAGS := -DHAVE_RCHD_DEFLATE -DHAVE_RCHD_LZMA -DHAVE_RCHD_FLAC -DHAVE_RCHD_ZSTD -DHAVE_RFLAC -DHAVE_RZSTD \
+	-isystem third_party/libretro-common/include -Ithird_party/libretro-common
+CHD_SOURCES := third_party/libretro-common/formats/chd/rchd.c third_party/libretro-common/encodings/encoding_deflate.c \
+	third_party/libretro-common/encodings/encoding_huffman.c third_party/libretro-common/encodings/encoding_rzstd.c \
+	third_party/libretro-common/encodings/encoding_crc32.c third_party/libretro-common/encodings/encoding_xxh64.c \
+	third_party/libretro-common/formats/7z/r7z_lzma.c third_party/libretro-common/formats/flac/rflac.c \
+	third_party/libretro-common/mgx_cpu_features.c
+OBJECTS_EXTRA += $(patsubst %.c,$(BUILD)/%.o,$(CHD_SOURCES))
+# libretro-common (unchanged upstream files: no -Werror)
+$(BUILD)/third_party/libretro-common/%.o: third_party/libretro-common/%.c
+	@mkdir -p $(@D)
+	$(CC) $(MACHDEP) -std=gnu99 $(CHD_OPT) -g -ffunction-sections -fdata-sections $(CHD_FLAGS) -c $< -o $@
+endif
 endif
 ifneq ($(filter 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 35 36 37 38,$(BIOS_PROBE)),)
 OBJECTS_EXTRA += $(BUILD)/src/core/integration/sh2_ppc_trace.o
@@ -418,6 +465,9 @@ SOURCES += src/platform/wiiu/vdp2_gpu.cpp
 # C reference model: image checks of the GPU path on the console (and the
 # VG_CHECK bench comparison with the CPU renderer).
 OBJECTS_EXTRA += $(BUILD)/src/core/vdp2gpu/vdp2gpu_model.o
+endif
+ifeq ($(PC_SAMPLE),1)
+SOURCES += src/platform/wiiu/pc_sampler.cpp
 endif
 ifeq ($(CORE_LOAD),1)
 SOURCES += src/platform/wiiu/core_load.cpp
@@ -615,7 +665,7 @@ $(BUILD)/%.o: %.S $(BUILD)/build_info.h
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(MACHDEP) -g -MMD -MP -c $< -o $@
 $(TARGET).elf: $(OBJECTS) $(CORE_LIBRARY)
-	$(CXX) $(LDFLAGS) $(OBJECTS) $(CORE_LIBRARY) -lwut -lm -o $@
+	$(CXX) $(LDFLAGS) $(OBJECTS) $(CORE_LIBRARY) $(USB_LIBS) -lwut -lm -o $@
 $(TARGET).rpx: $(TARGET).elf
 	elf2rpl $< $@
 $(TARGET).wuhb: $(TARGET).rpx assets/icon.png assets/tv.png assets/drc.png tools/package_wuhb.sh
@@ -796,7 +846,7 @@ $(BUILD)/src/core/vdp2gpu/vdp2gpu_model.o: src/core/vdp2gpu/vdp2gpu_model.c src/
 $(BUILD)/src/platform/wiiu/vdp2_gpu.o: $(BUILD)/vdp2gpu_shaders.h
 $(BUILD)/vdp2gpu_shaders.h: src/core/vdp2gpu/vdp2gpu_pixel.inc src/core/vdp2gpu/vdp2gpu_layout.h tools/build_vdp2_shaders.py
 	@mkdir -p $(dir $@)
-	python3 tools/build_vdp2_shaders.py $@ $(if $(CAFEGLSL),--compiler $(CAFEGLSL))
+	python3 tools/build_vdp2_shaders.py $@ $(if $(CAFEGLSL),--compiler $(CAFEGLSL)) $(if $(filter 1,$(AUTOTEST)),--debug-paths)
 endif
 ifneq ($(PRESENTER_SHADER_INC),)
 CPPFLAGS += -DMERCURYGX2_PRESENTER_SHADER_INC=\"$(abspath $(PRESENTER_SHADER_INC))\"
@@ -866,6 +916,87 @@ endif
 ifeq ($(SPRITE_LINE_PRIO),1)
 CPPFLAGS += -DMERCURYGX2_SPRITE_LINE_PRIO=1
 CORE_PROFILE_OPTION += --feature SPRITE_LINE_PRIO
+endif
+# 77: CD seek by FAD finds the track among all of them (Die Hard Arcade music)
+ifeq ($(CD_SEEK_FAD),1)
+CPPFLAGS += -DMERCURYGX2_CD_SEEK_FAD=1
+CORE_PROFILE_OPTION += --feature CD_SEEK_FAD
+endif
+ifeq ($(SCSP_IRQ_LEVEL),1)
+CPPFLAGS += -DMERCURYGX2_SCSP_IRQ_LEVEL=1
+CORE_PROFILE_OPTION += --feature SCSP_IRQ_LEVEL
+endif
+ifeq ($(SCSP_DSP),1)
+CPPFLAGS += -DMERCURYGX2_SCSP_DSP=1
+CORE_PROFILE_OPTION += --feature SCSP_DSP
+endif
+ifeq ($(VG_SPLIT),1)
+CPPFLAGS += -DMERCURYGX2_VG_SPLIT=1
+CORE_PROFILE_OPTION += --feature VG_SPLIT
+endif
+ifeq ($(PC_SAMPLE),1)
+CPPFLAGS += -DMERCURYGX2_PC_SAMPLE=1
+endif
+ifeq ($(IDLE_WRITES),1)
+ifneq ($(IDLE_LOOPS),1)
+$(error IDLE_WRITES needs IDLE_LOOPS=1)
+endif
+CPPFLAGS += -DMERCURYGX2_IDLE_WRITES=1
+endif
+ifeq ($(SETA_CODE_FINE),1)
+ifneq ($(SETA_CODE_MAP),1)
+$(error SETA_CODE_FINE needs SETA_CODE_MAP=1)
+endif
+CPPFLAGS += -DMERCURYGX2_SETA_CODE_FINE=1
+endif
+ifeq ($(USB_FAT),1)
+ifeq ($(wildcard $(WUT_ROOT)/usr/lib/libmocha.a $(WUT_ROOT)/usr/lib/libfat.a),)
+$(error USB_FAT needs libfat and libmocha in $$WUT_ROOT/usr (see third_party/usb-libraries/README.md))
+endif
+CPPFLAGS += -DMERCURYGX2_USB_FAT=1 -isystem $(WUT_ROOT)/usr/include
+USB_LIBS := -L$(WUT_ROOT)/usr/lib -lfat -lmocha
+endif
+ifeq ($(DISC_CHD),1)
+CPPFLAGS += -DMERCURYGX2_DISC_CHD=1 -isystem third_party/libretro-common/include
+endif
+ifeq ($(PAUSE_DUMP),1)
+CPPFLAGS += -DMERCURYGX2_PAUSE_DUMP=1
+endif
+ifeq ($(VDP1_SWAP_JOIN),1)
+CPPFLAGS += -DMERCURYGX2_VDP1_SWAP_JOIN=1
+CORE_PROFILE_OPTION += --feature VDP1_SWAP_JOIN
+endif
+ifeq ($(POLL_COUNT),1)
+CPPFLAGS += -DMERCURYGX2_POLL_COUNT=1
+endif
+ifeq ($(SETA_WAITS),1)
+CPPFLAGS += -DMERCURYGX2_SETA_WAITS=1
+endif
+ifeq ($(SCSP_REG_BE),1)
+CPPFLAGS += -DMERCURYGX2_SCSP_REG_BE=1
+CORE_PROFILE_OPTION += --feature SCSP_REG_BE
+endif
+ifeq ($(SCSP_TRACE),1)
+CPPFLAGS += -DMERCURYGX2_SCSP_TRACE=1
+CORE_PROFILE_OPTION += --feature SCSP_TRACE
+endif
+# 77: automatic VDP1 plot only after a frame change (Mednafen; Resident Evil camera changes)
+ifeq ($(VDP1_DRAW_ON_SWAP),1)
+CPPFLAGS += -DMERCURYGX2_VDP1_DRAW_ON_SWAP=1
+CORE_PROFILE_OPTION += --feature VDP1_DRAW_ON_SWAP
+endif
+# 77: VDP1 drawing as two lanes (rows split) on core 2 and core 0
+ifeq ($(VDP1_LANES),1)
+ifneq ($(VDP1_ASYNC),1)
+$(error VDP1_LANES splits the VDP1_ASYNC job)
+endif
+CPPFLAGS += -DMERCURYGX2_VDP1_LANES=1
+CORE_PROFILE_OPTION += --feature VDP1_LANES
+endif
+# test-only (Cemu bench): every two-lane draw redrawn as one lane and compared (log VDP1 LANES VERIFY)
+ifeq ($(VDP1_LANES_VERIFY),1)
+CPPFLAGS += -DMERCURYGX2_VDP1_LANES_VERIFY=1
+CORE_PROFILE_OPTION += --feature VDP1_LANES_VERIFY
 endif
 # 79: sound straight to AX at full speed (rate kept by the AX resampler), time stretch only when slower
 ifeq ($(SOUND_DIRECT),1)
@@ -1047,10 +1178,10 @@ endif
 # the menu). Each option is described in docs/build.md; the diagnostic ones
 # write nothing unless the log is turned on in Settings.
 # CAFEGLSL=<glslcompiler>: shader compiler outside this workspace (tools/cafeglsl).
-RELEASE_OPTIONS := BIOS_PROBE=38 MATCH_TRACE=1 PLAN_RUNS=1 COMPOSE_SPANS=1 VDP1_LINES=1 VDP1_SPANS=1 FAST_RAM=1 TILE_LINKS=1 CELL_MEMO=1 FRAME_SKIP=1 LOG_BATCH=1 DELAY_LOOPS=1 SPRITE_DIRECT=1 VRAM_TRACK=1 SETA_FASTPATH=1 SETA_DEVICE_READ=1 SCU_DMA_IDLE=1 LOG_ROTATE=1 PRESENT_ASYNC=1 DELAY_SLICE=1 SETA_LINKS=1 QUAD_TABLES=1 LOG_UDP_FALLBACK=1 CELL_PAGES=1 SOUND=1 CDDA_RESET=1 CELL_NAMES=1 CS2_WORD_DATA=1 CACHE_PURGE4=1 SETA_LDC_IRQ=1 SETA_CYCLES=1 SCSP_EGHOLD=1 SCU_DSP_IDLE=1 DSP_IDLE_DMA=1 VDP1_FIELD_SKIP=1 VG_CORE0=1 SOUND_STEAL=1 SOUND_DIRECT=1 VDP2_BYTE_WRITE=1 SPRITE_LINE_PRIO=1 POLL_LOOPS=1 CART_AUTO=1 VDP2_REJECTS=1 VDP1_ASYNC=1 VDP1_DIRTY=1 SH2_BOOST=1 SETA_STORE_RUNS=1 VDP2_GPU=1 IDLE_LOOPS=1 VDP1_EXACT=1 SOUND_CORE=1 SETA_CODE_MAP=1 CD_SEEK=1 DISC_AHEAD=1 SCU_DMA_FAST=1 SCU_DSP_DMA_NOW=1 LOG_WORKER=1 CORE_LOAD=1 LOOP_COSTS=1 VG_ASYNC=1 GUI=1
+RELEASE_OPTIONS := BIOS_PROBE=38 MATCH_TRACE=1 PLAN_RUNS=1 COMPOSE_SPANS=1 VDP1_LINES=1 VDP1_SPANS=1 FAST_RAM=1 TILE_LINKS=1 CELL_MEMO=1 FRAME_SKIP=1 LOG_BATCH=1 DELAY_LOOPS=1 SPRITE_DIRECT=1 VRAM_TRACK=1 SETA_FASTPATH=1 SETA_DEVICE_READ=1 SCU_DMA_IDLE=1 LOG_ROTATE=1 PRESENT_ASYNC=1 DELAY_SLICE=1 SETA_LINKS=1 QUAD_TABLES=1 LOG_UDP_FALLBACK=1 CELL_PAGES=1 SOUND=1 CDDA_RESET=1 CELL_NAMES=1 CS2_WORD_DATA=1 CACHE_PURGE4=1 SETA_LDC_IRQ=1 SETA_CYCLES=1 SCSP_EGHOLD=1 SCU_DSP_IDLE=1 DSP_IDLE_DMA=1 VDP1_FIELD_SKIP=1 VG_CORE0=1 SOUND_STEAL=1 SOUND_DIRECT=1 VDP2_BYTE_WRITE=1 SPRITE_LINE_PRIO=1 POLL_LOOPS=1 CART_AUTO=1 VDP2_REJECTS=1 VDP1_ASYNC=1 VDP1_LANES=1 VDP1_DRAW_ON_SWAP=1 CD_SEEK_FAD=1 VDP1_DIRTY=1 SH2_BOOST=1 SETA_STORE_RUNS=1 VDP2_GPU=1 IDLE_LOOPS=1 VDP1_EXACT=1 SOUND_CORE=1 SETA_CODE_MAP=1 CD_SEEK=1 DISC_AHEAD=1 SCU_DMA_FAST=1 SCU_DSP_DMA_NOW=1 LOG_WORKER=1 CORE_LOAD=1 LOOP_COSTS=1 VG_ASYNC=1 GUI=1 SCSP_IRQ_LEVEL=1 SCSP_DSP=1 VG_SPLIT=1 SCSP_REG_BE=1 SCSP_TRACE=1 SETA_WAITS=1 POLL_COUNT=1 VDP1_SWAP_JOIN=1 PAUSE_DUMP=1 DISC_CHD=1 USB_FAT=1 SETA_CODE_FINE=1 PC_SAMPLE=1 IDLE_WRITES=1
 .PHONY: release
 release:
-	$(MAKE) $(RELEASE_OPTIONS) BUILD=build-wiiu-release DIST_SD=dist-release/sd BUILD_PROFILE=release-0.3.0
+	$(MAKE) $(RELEASE_OPTIONS) BUILD=build-wiiu-release DIST_SD=dist-release/sd BUILD_PROFILE=release-0.4.0
 
 ifeq ($(GUI),1)
 $(BUILD)/src/net/https.o: CPPFLAGS += $(MBEDTLS_FLAGS)

@@ -30,6 +30,8 @@ int mgx_vdp_gpu_link_hit(unsigned slot,uint64_t serial);
 #endif
 #endif
 void mgx_vdp_gpu_shutdown(void);
+/* 78: ProcUI released the GPU for good (exit): no more GX2 calls. */
+void mgx_vdp_gpu_foreground_lost(void);
 /* Owning emulation thread only, outside worker groups. Source/readback bytes
  * are RGBA, point sampled, no blending/sRGB. Ordinary finish joins before
  * exposing readback. The compositor's begin_layer/finish_layer pair may defer

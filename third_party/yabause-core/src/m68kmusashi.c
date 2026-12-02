@@ -109,6 +109,10 @@ static void M68KMusashiSetFetch(u32 low_adr, u32 high_adr, pointer fetch_adr) {
 }
 
 static void FASTCALL M68KMusashiSetIRQ(s32 level) {
+#ifdef MERCURYGX2_SCSP_IRQ_LEVEL
+   /* 78: bit 31 = the SCSP's interrupt line level (0 lowers it) */
+   if (level & 0x80000000) { m68k_set_irq((unsigned)level & 7); return; }
+#endif
    if (level > 0)
       m68k_set_irq(level);
 }

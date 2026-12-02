@@ -21,6 +21,7 @@
 #include "core/vdp2gpu/vdp2gpu_layout.h"
 #include <coreinit/cache.h>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <gx2/clear.h>
 #include <gx2/context.h>
@@ -78,7 +79,11 @@ GX2Texture layer_tex[6]{}, mask_tex{}, output_tex{};
 unsigned image_w=0, image_h=0;
 uint32_t stamp=0;
 GX2Sampler point{};
-float *rows_vb=nullptr; // 512 rows x 4 vertices x (x corner, row, y corner, 0)
+float *rows_vb=nullptr; // 512 rows x 4 vertices x (x corner, row, y corner, 0), then 513 whole-image quads
+/* 78: quads 512 + n of rows_vb cover rows 0..n at once (a_pos.z = 0 or n):
+   the compositor draws a progressive image as one quad (per-row quads leave
+   half of every 2x2 quad the GPU shades idle). */
+constexpr unsigned VB_QUADS=512+513,VB_BYTES=VB_QUADS*4*16;
 bool ready=false, have_image=false;
 volatile bool disabled=false;   // GPU path withdrawn (self-test or image check): CPU renderer
 bool swap_set=false, tex_endian=true, full_export=true;
@@ -107,6 +112,7 @@ int plain_header(const uint32_t *h) {
 unsigned layer_w[6]{704,704,704,704,704,704}, layer_h[6]{256,256,256,256,256,256};
 /* 76: the image (MgxVgPacket::layer_base) whose layer L each buffer holds; 0: none known */
 unsigned layer_base[6]{};
+unsigned layer_half=0; /* 78: bit L: buffer L holds a hi-res rotation layer at half width (H_C_HALF) */
 
 void *alloc(size_t size,size_t align) {
     void *p=memalign(align<256?256:align,size);
@@ -259,8 +265,14 @@ void ts_collect(Packet &k) {
     for(unsigned i=0;i<TS_COUNT;++i)k.ts[i]=0;
     DCFlushRange(k.ts,TS_BYTES);
 }
+#ifdef MERCURYGX2_PAUSE_DUMP
+Packet *last_described; /* 81: the latest drawn packet that described its layers (pause dump) */
+#endif
 void draw(Packet &k) {
     const MgxVgPacket &p=k.p;
+#ifdef MERCURYGX2_PAUSE_DUMP
+    if(p.described==1)last_described=&k;
+#endif
     const uint32_t *d=p.desc;
     GX2SetContextState(context);
     /* CPU-written tables: flush the CPU cache and invalidate the GPU texture
@@ -298,11 +310,12 @@ void draw(Packet &k) {
     GX2SetColorControl(GX2_LOGIC_OP_COPY,0,FALSE,TRUE);
     GX2SetTargetChannelMasks(GX2_CHANNEL_MASK_RGBA,static_cast<GX2ChannelMask>(0),static_cast<GX2ChannelMask>(0),static_cast<GX2ChannelMask>(0),
         static_cast<GX2ChannelMask>(0),static_cast<GX2ChannelMask>(0),static_cast<GX2ChannelMask>(0),static_cast<GX2ChannelMask>(0));
-    GX2SetAttribBuffer(0,512*4*16,16,rows_vb);
+    GX2SetAttribBuffer(0,VB_BYTES,16,rows_vb);
     ts_mark(k,0);
     if(p.described==2) {
         for(auto &cb:layers) {GX2ClearColor(&cb,0,0,0,0);GX2SetContextState(context);flush_target(cb);}
         for(unsigned L=0;L<6;++L)layer_w[L]=layer_h[L]=layer_base[L]=0;
+        layer_half=0;
     }
     if(p.described==1) {
         ++stats_described;
@@ -327,7 +340,10 @@ void draw(Packet &k) {
         for(unsigned L=0;L<6;++L) {
             const int hb=VG_HDR(L);
             const uint32_t kind=d[hb+H_KIND];
-            const unsigned rows=d[hb+H_ROWS]<256?d[hb+H_ROWS]:256,width=d[hb+H_WIDTH]<704?d[hb+H_WIDTH]:704;
+            const unsigned rows=d[hb+H_ROWS]<256?d[hb+H_ROWS]:256;
+            /* 78: a hi-res rotation layer repeats each pixel twice: drawn at half width */
+            const bool half=kind==VG_KIND_ROT && d[hb+H_HIRES]!=0;
+            const unsigned full=d[hb+H_WIDTH]<704?d[hb+H_WIDTH]:704,width=half?(full+1)/2:full;
             /* 70: the layer passes write every pixel of width x rows (zero
                where the layer has none), so the buffer needs a clear only
                when what was written since the last one is not covered. */
@@ -336,12 +352,12 @@ void draw(Packet &k) {
             if(clear) {
                 GX2ClearColor(&layers[L],0,0,0,0);
                 GX2SetContextState(context);
-                layer_w[L]=layer_h[L]=layer_base[L]=0;++clears_done;
+                layer_w[L]=layer_h[L]=layer_base[L]=0;layer_half&=~(1u<<L);++clears_done;
             } else ++clears_skipped;
             /* 76: same descriptor words and memory as the image this buffer
                holds (the core compares them): keep it */
             const bool keep=draws && kind!=VG_KIND_SPRITE && !clear && !mgx_vg_debug && p.layer_base[L] && p.layer_base[L]==layer_base[L] &&
-                            layer_w[L]==width && layer_h[L]==rows;
+                            layer_w[L]==width && layer_h[L]==rows && ((layer_half>>L)&1u)==unsigned(half);
             if(keep) {++reused_layers;ts_mark(k,2+L);continue;}
             layer_base[L]=draws && kind!=VG_KIND_SPRITE?p.layer_base[L]:0;
             if(draws) {
@@ -349,13 +365,14 @@ void draw(Packet &k) {
                 if(kind!=VG_KIND_SPRITE) {if(plain==2)++plain_layers;else if(plain)++nofx_layers;else ++generic_layers;}
                 const Pass &s=passes[kind==VG_KIND_SCROLL?(plain==2?P_LAYER_PLAIN:plain?P_LAYER_NOFX:P_LAYER):
                                      kind==VG_KIND_ROT?(plain==2?P_ROT_PLAIN:plain?P_ROT_NOFX:P_ROT):P_SPRITE];
-                set_target(layers[L],width,rows);
+                set_target(layers[L],(width+1)/2,rows*2); /* 78: row pairs (build_vdp2_shaders.py) */
                 use(s);bind_common(s,k);
                 GX2SetPixelUniformReg(s.ps_hdr,VG_HDR_WORDS,d+hb);
                 if(s.ps_dbg>=0) {const int32_t dbg[4]={(mgx_vg_debug%10000)/100,0,0,0};GX2SetPixelUniformReg(s.ps_dbg,4,dbg);}
-                size_uniform(s,float(layers[L].surface.width),float(layers[L].surface.height),float(width),float(L));
+                size_uniform(s,float(layers[L].surface.width),float(layers[L].surface.height),float((width+1)/2),float(L));
                 GX2DrawEx(GX2_PRIMITIVE_MODE_QUADS,rows*4,0,1);
                 layer_w[L]=width;layer_h[L]=rows;
+                layer_half=half?layer_half|(1u<<L):layer_half&~(1u<<L);
             }
             if(clear || draws)flush_target(layers[L]);
             ts_mark(k,2+L);
@@ -367,15 +384,31 @@ void draw(Packet &k) {
         const unsigned w=d[chb+H_VDP2W]<704?d[chb+H_VDP2W]:704,h=d[chb+H_VDP2H]<512?d[chb+H_VDP2H]:512;
         set_target(output,w,h);
         use(c);bind_common(c,k);
-        GX2SetPixelUniformReg(c.ps_hdr,VG_HDR_WORDS,d+chb);
         if(c.ps_dbg>=0) {const int32_t dbg[4]={mgx_vg_debug%100==98||mgx_vg_debug%100==99?0:mgx_vg_debug%100,0,0,0};GX2SetPixelUniformReg(c.ps_dbg,4,dbg);}
         /* 79: only the rows of this field (COMPOSE_VS): first + n * step */
         const unsigned first=d[chb+H_C_ILLINE]<h?d[chb+H_C_ILLINE]:0,step=d[chb+H_C_ILINC]==2?2:1;
         const unsigned drawn_rows=(h-first+step-1)/step;
-        size_uniform(c,float(output.surface.width),float(output.surface.height),float(w),float(first+1024*step));
-        GX2DrawEx(GX2_PRIMITIVE_MODE_QUADS,drawn_rows*4,0,1);
+        /* 80: double-density interlace is shown field by field ("bob"); the
+           AUTOTEST checks compare the woven image with the model's */
+#ifdef MERCURYGX2_AUTOTEST
+        const unsigned bob=0;
+#else
+        const unsigned bob=step==2?1u:0u;
+#endif
+        {   static uint32_t chdr[VG_HDR_WORDS];
+            std::memcpy(chdr,d+chb,sizeof(chdr));chdr[H_C_HALF]=layer_half; /* 78 */
+            chdr[H_C_BOB]=bob; /* 80 */
+            GX2SetPixelUniformReg(c.ps_hdr,VG_HDR_WORDS,chdr);}
+        if(bob) { /* 80: the field alone, as a half-height image (no combing between fields) */
+            size_uniform(c,float(output.surface.width),float(output.surface.height),float(w),float(0+1024*1));
+            GX2DrawEx(GX2_PRIMITIVE_MODE_QUADS,4,(512+drawn_rows)*4,1);
+        } else {
+            size_uniform(c,float(output.surface.width),float(output.surface.height),float(w),float(first+1024*step));
+            if(step==1)GX2DrawEx(GX2_PRIMITIVE_MODE_QUADS,4,(512+drawn_rows)*4,1); /* 78: one quad */
+            else GX2DrawEx(GX2_PRIMITIVE_MODE_QUADS,drawn_rows*4,0,1);
+        }
         flush_target(output);
-        image_w=w;image_h=h;
+        image_w=w;image_h=bob?drawn_rows:h;
         have_image=true;
     }
     ts_mark(k,8);
@@ -390,13 +423,37 @@ extern "C" MgxVgPacket *mgx_vg_packet_begin(void) {
     if(!ready || disabled)return nullptr;
     ++stats_begins;
     for(unsigned pass=0;pass<2;++pass) {
-        for(auto &k:packets)if(k.state==FREE) {k.state=FILLING;k.p.described=0;k.p.cpu_flushed=0;return &k.p;}
+        for(auto &k:packets)if(k.state==FREE) {
+#ifdef MERCURYGX2_PAUSE_DUMP
+            if(&k==last_described)last_described=nullptr; /* about to be rewritten */
+#endif
+            k.state=FILLING;k.p.described=0;k.p.cpu_flushed=0;return &k.p;}
         // All packets in use: the GPU is still drawing an older image.
         GX2DrawDone();++stats_waits;
         for(auto &k:packets)if(k.state==INFLIGHT) {ts_collect(k);k.state=FREE;}
     }
     return nullptr;
 }
+#ifdef MERCURYGX2_PAUSE_DUMP
+/* 81: the packet of the last described image, as the GPU drew it, in the
+   files of the host check (MGX_VG_PACKET): prefix-desc/vram/cram/fb.bin, raw
+   memory (big-endian words). Owner thread, game paused. */
+extern "C" int mgx_vg_dump_last(const char *prefix) {
+    if(!last_described)return 0;
+    const MgxVgPacket &p=last_described->p;
+    const struct {const char *name;const void *data;unsigned bytes;} parts[]={
+        {"desc",p.desc,VG_DESC_WORDS*4},{"vram",p.vram,VG_VRAM_WORDS*4},{"cram",p.cram,VG_CRAM_WORDS*4},{"fb",p.fb,VG_FB_WORDS*4}};
+    int ok=1;
+    for(const auto &part:parts) {
+        char path[256];std::snprintf(path,sizeof(path),"%s-%s.bin",prefix,part.name);
+        FILE *f=std::fopen(path,"wb");
+        if(!f) {ok=0;continue;}
+        if(std::fwrite(part.data,1,part.bytes,f)!=part.bytes)ok=0;
+        if(std::fclose(f))ok=0;
+    }
+    return ok;
+}
+#endif
 extern "C" void mgx_vg_packet_submit(MgxVgPacket *packet,const void *) {
     for(auto &k:packets)if(&k.p==packet) {
         /* Every image is drawn, presented or not: interlaced fields
@@ -588,20 +645,24 @@ bool vdp2_gpu_init() {
     if(!context){fail_step=__LINE__;goto fail;}
     GX2SetupContextStateEx(context,TRUE);
     GX2InitSampler(&point,GX2_TEX_CLAMP_MODE_CLAMP,GX2_TEX_XY_FILTER_MODE_POINT);
-    rows_vb=static_cast<float *>(alloc(512*4*16,GX2_VERTEX_BUFFER_ALIGNMENT));
+    rows_vb=static_cast<float *>(alloc(VB_BYTES,GX2_VERTEX_BUFFER_ALIGNMENT));
     if(!rows_vb){fail_step=__LINE__;goto fail;}
     for(unsigned r=0;r<512;++r) {
         const float q[16]={0,float(r),0,0, 0,float(r),1,0, 1,float(r),1,0, 1,float(r),0,0};
         std::memcpy(rows_vb+r*16,q,sizeof(q));
     }
-    GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER,rows_vb,512*4*16);
+    for(unsigned n=0;n<=512;++n) {
+        const float q[16]={0,0,0,0, 0,0,float(n),0, 1,0,float(n),0, 1,0,0,0};
+        std::memcpy(rows_vb+(512+n)*16,q,sizeof(q));
+    }
+    GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER,rows_vb,VB_BYTES);
     if(!choose_mode()) {
         WHBLogPrintf("VDP2 GPU MODE %s: the VDP2 stays on the CPU renderer",mode_name);
         {fail_step=__LINE__;goto fail;}
     }
     WHBLogPrintf("VDP2 GPU MODE %s",mode_name);
     for(auto &k:packets)if(!packet_init(k)){fail_step=__LINE__;goto fail;}
-    for(unsigned L=0;L<6;++L)if(!target(layers[L],layer_tex[L],GX2_SURFACE_FORMAT_UINT_R32_G32,704,256,GX2_TILE_MODE_DEFAULT)){fail_step=__LINE__;goto fail;}
+    for(unsigned L=0;L<6;++L)if(!target(layers[L],layer_tex[L],GX2_SURFACE_FORMAT_UINT_R32_G32,352,512,GX2_TILE_MODE_DEFAULT)){fail_step=__LINE__;goto fail;} // 78: row pairs
     if(!target(mask,mask_tex,GX2_SURFACE_FORMAT_UINT_R8,VG_TEX_W,VG_MASK_BYTES/VG_TEX_W,GX2_TILE_MODE_LINEAR_ALIGNED)){fail_step=__LINE__;goto fail;}
     if(!target(output,output_tex,GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8,704,512,GX2_TILE_MODE_LINEAR_ALIGNED)){fail_step=__LINE__;goto fail;}
     output_tex.compMap=GX2_COMP_MAP(GX2_SQ_SEL_R,GX2_SQ_SEL_G,GX2_SQ_SEL_B,GX2_SQ_SEL_1); // display: opaque, as the CPU presenter

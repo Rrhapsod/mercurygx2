@@ -59,7 +59,7 @@ void BootSelection::tick() {
             std::memcpy(dirs_[queued_++],path,static_cast<size_t>(n)+1);
         } else if(S_ISREG(info.st_mode)) {
             const char *ext=std::strrchr(entry->d_name,'.');
-            if(!ext || strcasecmp(ext,".cue"))continue;
+            if(!ext || (strcasecmp(ext,".cue") && strcasecmp(ext,".iso") && strcasecmp(ext,".chd")))continue; /* 0.3.1: ISO, CHD */
             if(count_==Paths) {limited_=true;continue;}
             std::memcpy(images_[count_++],path,static_cast<size_t>(n)+1);
         }

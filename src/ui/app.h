@@ -32,6 +32,7 @@ struct Paths {
     std::string sd_root;     // "/vol/external01"
     std::string app_root;    // sd_root + "/mercurygx2"
     std::string bios_dir, covers_dir, settings_file;
+    std::string usb_root;    // "usb:/" when a FAT32 USB drive is mounted (0.3.1), else empty
 };
 
 // 0.3.0: Update = the Settings row (the platform checks, downloads or, when
@@ -94,10 +95,26 @@ private:
     // touch
     bool touching_=false, touch_moved_=false, swallow_=false;
     int touch_x0_=0, touch_y0_=0, touch_last_y_=0;
-    // covers: path -> image scaled for a size
-    struct CoverEntry {bool tried=false;Image original;std::map<long, Image> scaled;unsigned long long used=0;};
+    // covers: path -> the cover reduced once (base) and exact sizes.
+    // 0.3.1: the card faces of games without a cover are cached the same
+    // way; while the carousel moves, cards are scaled from the base (fast,
+    // no allocation) instead of being resampled at every new size.
+    struct CoverEntry {
+        bool tried=false;
+        Image base;                       // cover fitted in 320x320 (empty: no cover)
+        std::map<long, Image> scaled;     // exact sizes (w * 4096 + h)
+        std::string face_name;            // title cards: the name they show
+        std::map<int, Image> faces;       // title card faces by size (alpha 0 outside the stepped corners)
+        unsigned long long used=0;
+    };
     std::map<std::string, CoverEntry> covers_;
     unsigned long long cover_clock_=0;
+    bool moving_=false;                   // the carousel / grid / list is animating
+    double idle_time_=0;                  // seconds without input or animation (cover reads wait for it)
+    int wordmark_w_=0;                    // header wordmark width (drawn in the background)
+    CoverEntry &cover_entry(const Game &g);
+    void draw_title_face(Canvas &c, Rect r, const Game &g);
+    const Image *title_face(const Game &g, int size, bool create);
 
     // input
     uint32_t navigation(const UiInput &in, double dt);
@@ -108,6 +125,9 @@ private:
     Action folder_screen(uint32_t nav);
     Action pause_screen(uint32_t nav);
     void open_folder(const std::string &path);
+    bool on_usb(const std::string &path) const;
+    const std::string &root_of(const std::string &path) const;
+    std::string shown_path(const std::string &path) const;
     void change_setting(int row, int direction);
     void save_settings();
     void rescan();
@@ -131,7 +151,8 @@ private:
     void draw_dialog(Canvas &c);
     void draw_splash(Canvas &c);
     void draw_arrow(Canvas &c, int cx, int cy, int size, bool right, Color color);
-    const Image *cover(const Game &g, int max_w, int max_h);
+    const Image *cover(const Game &g, int max_w, int max_h);   // exact size (created now)
+    bool has_cover(const Game &g);
     std::string setting_value(int row) const;
 };
 

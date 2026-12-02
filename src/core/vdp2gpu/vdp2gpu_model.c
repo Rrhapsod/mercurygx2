@@ -8,6 +8,7 @@
  * gives the image the GPU must produce for a packet (image checks of
  * vdp2_gpu.cpp, owner thread) and, in the VG_CHECK bench build only, the
  * core thread compares it with the CPU renderer. */
+#include "core/integration/saturn_core.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -254,14 +255,17 @@ void mgx_vg_packet_submit(MgxVgPacket *pk, const void *cpu_image)
          vgp-<frame>-*.bin (GLSL check on a host GPU, tests/vdp2gpu/gl_check.py) */
       const char *want = getenv("MGX_VG_PACKET");
       char key[32], list[256];
+      /* 78: "s" first = Saturn frame numbers (mercury_saturn_frames) instead of model images */
+      const int saturn = want && want[0] == 's';
+      const unsigned long long number = saturn ? (unsigned long long)mercury_saturn_frames() : frames + 1;
       if (want) {
          char *c;
-         snprintf(list, sizeof(list), ",%s,", want);
+         snprintf(list, sizeof(list), ",%s,", want + saturn);
          for (c = list; *c; ++c) if (*c == ':') *c = ','; /* ':' also separates (runner case lists use ',') */
-         snprintf(key, sizeof(key), ",%llu,", frames + 1);
+         snprintf(key, sizeof(key), ",%llu,", number);
       }
       dump_packet = want && pk->described == 1 && strstr(list, key);
-      dump_frame = frames + 1;
+      dump_frame = number;
       if (dump_packet) {
          char path[128];
          FILE *f;

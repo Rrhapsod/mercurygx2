@@ -16,6 +16,7 @@ struct Settings {
     unsigned view=0;         // game list: 0 carousel, 1 grid, 2 list
     bool clean_names=true;   // 0.3.0: names without the (...) / [...] tags
     bool show_fps=false;     // 0.3.0: frames per second over the game picture
+    unsigned aspect=0;       // 0.3.1: game picture 0 4:3, 1 16:9 (stretched over the screen)
     bool touch=true;         // 0.3.0: GamePad touch screen (menus and the touch that opens the pause)
     bool update_test=false;  // 0.3.0, settings.cfg only: offer the latest release even if not newer (tests the updater)
     std::string last_game;   // path of the last game started (cursor position)

@@ -63,7 +63,14 @@ static int sleep_wait_ms(void) {
    return 0;
 }
 static void wake_signal(void) {OSSignalSemaphore(&wake);}
-static void cpu_relax(void) {}
+/* 81: yield between polls. The worker spins at the priority of the VDP1
+ * lane on the same core (core 0), and coreinit does not time-slice threads
+ * of equal priority: the lane's draw only ran when the owner stopped posting
+ * sound jobs for 2 ms (it waited for that very draw at the frame change).
+ * Physical 80: each NiGHTS draw took ~13 ms on the lane for ~0.5 ms of work.
+ * Yielding lets a ready lane run; the owner then takes the sound jobs the
+ * worker has not started (SOUND_STEAL), with the same results. */
+static void cpu_relax(void) {OSYieldThread();}
 #else
 #include <pthread.h>
 #include <stdlib.h>

@@ -620,6 +620,31 @@ FN SprInfo sprite_info(S32 type, S32 px) {
    s.pixel = px;
    return s;
 }
+/* 78: line word L_SP_PRIO + n / L_SP_CCT + n with constant indices only (as
+ * plane_line): a run-time index into the line words made the sprite shader
+ * keep them in indexed registers (address register, 35 GPRs). */
+FN S32 sp_prio(S32 n) {
+   U32 a = LN(L_SP_PRIO + 0);
+   if (n == 1) a = LN(L_SP_PRIO + 1);
+   if (n == 2) a = LN(L_SP_PRIO + 2);
+   if (n == 3) a = LN(L_SP_PRIO + 3);
+   if (n == 4) a = LN(L_SP_PRIO + 4);
+   if (n == 5) a = LN(L_SP_PRIO + 5);
+   if (n == 6) a = LN(L_SP_PRIO + 6);
+   if (n == 7) a = LN(L_SP_PRIO + 7);
+   return TOI(a);
+}
+FN S32 sp_cct(S32 n) {
+   U32 a = LN(L_SP_CCT + 0);
+   if (n == 1) a = LN(L_SP_CCT + 1);
+   if (n == 2) a = LN(L_SP_CCT + 2);
+   if (n == 3) a = LN(L_SP_CCT + 3);
+   if (n == 4) a = LN(L_SP_CCT + 4);
+   if (n == 5) a = LN(L_SP_CCT + 5);
+   if (n == 6) a = LN(L_SP_CCT + 6);
+   if (n == 7) a = LN(L_SP_CCT + 7);
+   return TOI(a);
+}
 /* pixels of the line before i that passed the early window test (the
  * readout position only advances for them) */
 FN S32 sprite_readout_count(S32 i, S32 j, S32 vw, S32 vh) {
@@ -676,14 +701,14 @@ FN S32 sprite_alpha_bank(S32 i, S32 j, S32 vw, S32 vh, SprInfo s, U32 dot) {
    if (test_both_window(HDI(H_CCWCTL), clip_hd(H_CCCLIP), i, j, vw, vh) != 0 && (ccctl & 0x40) != 0) {
       S32 cs = HDI(H_SP_SPCCCS);
       S32 cn = HDI(H_SP_SPCCN);
-      S32 pr = LNI(L_SP_PRIO + s.priority);
+      S32 pr = sp_prio(s.priority);
       BOOL transparent = (cs == 0 && pr <= cn) || (cs == 1 && pr == cn) || (cs == 2 && pr >= cn) ||
                          (cs == 3 && (dot & 0x80000000u) != 0u);
       if ((ccctl & 0x200) != 0) {
-         alpha = LNI(L_SP_CCT + s.colorcalc);
+         alpha = sp_cct(s.colorcalc);
          if (transparent) alpha |= 0x80;
       } else if (transparent) {
-         alpha = LNI(L_SP_CCT + s.colorcalc);
+         alpha = sp_cct(s.colorcalc);
          if ((ccctl & 0x100) != 0) alpha |= 0x80;
       }
    }
@@ -729,24 +754,24 @@ FN Pix sprite_pixel(S32 i) {
          return pix_none();
       }
       SprInfo s = sprite_info(type, pixel);
-      if (s.nshadow) return pix_put(LNI(L_SP_PRIO + s.priority), colsat16(0x3f, 0u), ls, 1, 0);
+      if (s.nshadow) return pix_put(sp_prio(s.priority), colsat16(0x3f, 0u), ls, 1, 0);
       U32 dot = color_ram_get_color(HDI(H_CRAMMODE), HDI(H_SP_VDP1OFS) + s.pixel);
       S32 alpha = sprite_alpha_bank(i, j, vw, vh, s, dot);
       S32 st = 0;
       if (s.mshadow) {
          st = 2;
-         if (s.pixel == 0) return pix_put(LNI(L_SP_PRIO + s.priority), line_color_offset(colsat32(alpha, 0u)), ls, st, 0);
+         if (s.pixel == 0) return pix_put(sp_prio(s.priority), line_color_offset(colsat32(alpha, 0u)), ls, st, 0);
       }
       if (swe && test_both_window(wctl, clip_ln(L_CLIP), i, j, vw, vh) == 0) return pix_none();
-      return pix_put(LNI(L_SP_PRIO + s.priority), line_color_offset(colsat32(alpha, dot)), ls, st, 0);
+      return pix_put(sp_prio(s.priority), line_color_offset(colsat32(alpha, dot)), ls, st, 0);
    }
    S32 pixel = TOI(fb_byte(at));
    if (pixel == 0) return pix_none();
    SprInfo s = sprite_info(type, pixel);
-   if (s.nshadow) return pix_put(LNI(L_SP_PRIO + s.priority), colsat16(0x3f, 0u), ls, 1, 0);
+   if (s.nshadow) return pix_put(sp_prio(s.priority), colsat16(0x3f, 0u), ls, 1, 0);
    U32 dot = color_ram_get_color(HDI(H_CRAMMODE), HDI(H_SP_VDP1OFS) + s.pixel);
    S32 alpha = sprite_alpha_bank(i, j, vw, vh, s, dot);
-   return pix_put(LNI(L_SP_PRIO + s.priority), line_color_offset(colsat32(alpha, dot)), ls, 0, 0);
+   return pix_put(sp_prio(s.priority), line_color_offset(colsat32(alpha, dot)), ls, 0, 0);
 }
 /* Sprite window mask: index written by output pixel i of row oy, or -1.
  * (VidsoftDrawSprite writes spr_window_mask[y * vdp2width + x] with the

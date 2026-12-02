@@ -7,6 +7,7 @@ bool video_init();
 void video_draw(const char* const* lines, size_t count);
 void video_draw_ui(const uint8_t *rgba, unsigned width, unsigned height, bool changed); /* 71: menu canvas */
 void video_set_game_screen(unsigned screen); /* 0 TV, 1 GamePad (game frames only) */
+void video_set_aspect(unsigned aspect); /* 0.3.1: game picture 0 4:3, 1 16:9 stretched */
 void video_draw_frame(const uint8_t *rgba,unsigned width,unsigned height,const char *status);
 void video_shutdown();
 #ifdef MERCURYGX2_PRESENT_ASYNC

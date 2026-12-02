@@ -33,15 +33,21 @@ bool Canvas::clipped(Rect &r) const {
     return true;
 }
 
+namespace {
+/* x / 255 for 0 <= x <= 65534 (exact), without a division (0.3.1: the menu
+ * blends every pixel; integer division is slow on the Espresso) */
+inline unsigned div255(unsigned x) {return (x + 1 + (x >> 8)) >> 8;}
+}
+
 inline void Canvas::blend(int x, int y, Color c, unsigned coverage) {
-    const unsigned a=(c.a * coverage + 127) / 255;
+    const unsigned a=coverage >= 255 ? c.a : div255(c.a * coverage + 127);
     if(!a) return;
     uint8_t *p=&pixels_[(size_t(y) * width_ + x) * 4];
     if(a >= 255) {p[0]=c.r;p[1]=c.g;p[2]=c.b;p[3]=255;return;}
     const unsigned ia=255 - a;
-    p[0]=uint8_t((c.r * a + p[0] * ia + 127) / 255);
-    p[1]=uint8_t((c.g * a + p[1] * ia + 127) / 255);
-    p[2]=uint8_t((c.b * a + p[2] * ia + 127) / 255);
+    p[0]=uint8_t(div255(c.r * a + p[0] * ia + 127));
+    p[1]=uint8_t(div255(c.g * a + p[1] * ia + 127));
+    p[2]=uint8_t(div255(c.b * a + p[2] * ia + 127));
     p[3]=255;
 }
 
@@ -60,9 +66,22 @@ void Canvas::gradient_v(Rect r, Color top, Color bottom) {
 }
 
 void Canvas::fill(Rect r, Color c) {
-    if(!clipped(r)) return;
-    for(int y=r.y;y < r.y + r.h;++y)
-        for(int x=r.x;x < r.x + r.w;++x) blend(x, y, c, 255);
+    if(!c.a || !clipped(r)) return;
+    const unsigned a=c.a, ia=255 - a;
+    const unsigned cr=c.r * a + 127, cg=c.g * a + 127, cb=c.b * a + 127;
+    for(int y=r.y;y < r.y + r.h;++y) {
+        uint8_t *p=&pixels_[(size_t(y) * width_ + r.x) * 4];
+        if(a == 255) {
+            for(int x=0;x < r.w;++x, p+=4) {p[0]=c.r;p[1]=c.g;p[2]=c.b;p[3]=255;}
+        } else {
+            for(int x=0;x < r.w;++x, p+=4) {
+                p[0]=uint8_t(div255(cr + p[0] * ia));
+                p[1]=uint8_t(div255(cg + p[1] * ia));
+                p[2]=uint8_t(div255(cb + p[2] * ia));
+                p[3]=255;
+            }
+        }
+    }
 }
 
 namespace {
@@ -178,6 +197,48 @@ void Canvas::blend_mask(int x, int y, const uint8_t *mask, int w, int h, int str
     }
 }
 
+/* 0.3.1: bilinear scaling in 16.16 fixed point, opaque pixels stored
+ * directly (menu animations: a cover drawn at a new size every frame) */
+void Canvas::draw_image_scaled(Rect dst, const uint8_t *rgba, int w, int h) {
+    if(!rgba || w <= 0 || h <= 0 || dst.w <= 0 || dst.h <= 0) return;
+    const Rect full=dst;
+    if(!clipped(dst)) return;
+    const int32_t sx_step=int32_t((int64_t(w) << 16) / full.w), sy_step=int32_t((int64_t(h) << 16) / full.h);
+    const int32_t sx0=sx_step / 2 - 0x8000, sy0=sy_step / 2 - 0x8000;
+    for(int y=dst.y;y < dst.y + dst.h;++y) {
+        int32_t sy=sy0 + (y - full.y) * sy_step;
+        if(sy < 0) sy=0;
+        int y0=sy >> 16;
+        if(y0 > h - 1) y0=h - 1;
+        const int y1=y0 + 1 < h ? y0 + 1 : h - 1;
+        const unsigned fy=unsigned(sy >> 8) & 0xFF;
+        const uint8_t *r0=rgba + size_t(y0) * w * 4, *r1=rgba + size_t(y1) * w * 4;
+        uint8_t *p=&pixels_[(size_t(y) * width_ + dst.x) * 4];
+        int32_t sx=sx0 + (dst.x - full.x) * sx_step;
+        for(int x=0;x < dst.w;++x, p+=4, sx+=sx_step) {
+            const int32_t cx=sx < 0 ? 0 : sx;
+            int x0=cx >> 16;
+            if(x0 > w - 1) x0=w - 1;
+            const int x1=x0 + 1 < w ? x0 + 1 : w - 1;
+            const unsigned fx=unsigned(cx >> 8) & 0xFF;
+            const uint8_t *a=r0 + x0 * 4, *b=r0 + x1 * 4, *c2=r1 + x0 * 4, *d=r1 + x1 * 4;
+            uint8_t v[4];
+            for(int k=0;k < 4;++k) {
+                const unsigned top=a[k] * (256 - fx) + b[k] * fx, bot=c2[k] * (256 - fx) + d[k] * fx;
+                v[k]=uint8_t((top * (256 - fy) + bot * fy + 32768) >> 16);
+            }
+            if(v[3] == 255) {p[0]=v[0];p[1]=v[1];p[2]=v[2];p[3]=255;}
+            else if(v[3]) {
+                const unsigned al=v[3], ia=255 - al;
+                p[0]=uint8_t(div255(v[0] * al + p[0] * ia + 127));
+                p[1]=uint8_t(div255(v[1] * al + p[1] * ia + 127));
+                p[2]=uint8_t(div255(v[2] * al + p[2] * ia + 127));
+                p[3]=255;
+            }
+        }
+    }
+}
+
 void Canvas::draw_image(Rect dst, const uint8_t *rgba, int w, int h, unsigned opacity, int radius) {
     if(!rgba || w <= 0 || h <= 0 || dst.w <= 0 || dst.h <= 0) return;
     const Rect full=dst;
@@ -189,6 +250,11 @@ void Canvas::draw_image(Rect dst, const uint8_t *rgba, int w, int h, unsigned op
             Color c;
             if(same) {
                 const uint8_t *s=rgba + (size_t(y - full.y) * w + (x - full.x)) * 4;
+                if(s[3] == 255 && opacity >= 255 && !radius) { /* 0.3.1: opaque copy */
+                    uint8_t *p=&pixels_[(size_t(y) * width_ + x) * 4];
+                    p[0]=s[0];p[1]=s[1];p[2]=s[2];p[3]=255;
+                    continue;
+                }
                 c=Color{s[0], s[1], s[2], s[3]};
             } else {
                 /* bilinear */
@@ -208,7 +274,7 @@ void Canvas::draw_image(Rect dst, const uint8_t *rgba, int w, int h, unsigned op
             }
             unsigned cov=255;
             if(radius) cov=round_coverage(full, radius, x, y);
-            c.a=uint8_t(c.a * opacity / 255);
+            if(opacity < 255) c.a=uint8_t(div255(c.a * opacity + 127));
             blend(x, y, c, cov);
         }
     }
