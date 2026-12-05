@@ -29,6 +29,14 @@
 #ifdef MERCURYGX2_VDP2_REJECTS
 extern "C" uint64_t mgx_vdp2_reject[13]; /* vdp_band_scroll.inc */
 #endif
+#ifdef MERCURYGX2_VDP1_BUDGET
+extern "C" unsigned long long mgx_vdp1_budget_cuts,mgx_vdp1_budget_cut_commands; /* vdp1.c */
+extern "C" uint32_t mgx_vdp1_budget,mgx_vdp1_budget_max;
+#endif
+#ifdef MERCURYGX2_VDP1_LATE_READ
+extern "C" unsigned long long mgx_vdp1_late_stats[6]; /* vdp1.c */
+extern "C" uint32_t mgx_vdp1_late_cap;
+#endif
 #ifdef MERCURYGX2_VDP1_DIRTY
 extern "C" uint64_t mercury_vdp1_copied_kib; /* vidsoft.c */
 #ifdef MERCURYGX2_VDP1_LANES
@@ -119,6 +127,9 @@ extern "C" void mgx_sound_route(int device);  /* sound_ax.c: 0 TV, 1 GamePad */
 extern "C" void mgx_sound_pause(int pause);
 #endif
 extern "C" unsigned long long mgx_scu_counts[4],mgx_scu_dma_dst[16]; /* scu.c (70, log only) */
+#ifdef MERCURYGX2_SETA_CORE
+extern "C" unsigned long long mgx_seta_foreign_slices[2]; /* seta_core.c (0.4.1, log only) */
+#endif
 #ifdef MERCURYGX2_VG_ASYNC
 extern "C" unsigned long long mercury_vg_async_jobs,mercury_vg_async_sync,mercury_vg_copied_kib; /* vidsoft.c */
 #endif
@@ -162,8 +173,14 @@ namespace {
  * and pad bit alt_bit halfway between, writes the displayed image of the listed
  * frames to shots/<frame>.ppm and autotest.done after `frames` frames. Lines:
  * disc=games/...cue region=1|4|12 ram=0|1|4|auto frameskip=0|1|2 async=0|1
- * start_every=N alt_bit=B frames=N shots=a,b,c */
+ * start_every=N alt_bit=B frames=N shots=a,b,c
+ * input=path (96): plays a recorded session (frame,buttons in hex, as
+ * extracted from the INPUT log lines) instead of start_every; analog
+ * sessions (97) add a third column, the 3D Control Pad axes. */
+#include <vector>
 namespace {
+std::vector<uint16_t> autotest_input;
+std::vector<uint32_t> autotest_axes;
 struct AutoTest {
     bool active=false,started=false,finished=false;
     char disc[512]{};unsigned region=1,ram=0,frameskip=0,start_every=180,frames=3600,shots[32]{},shot_count=0;
@@ -196,6 +213,7 @@ void autotest_load() {
 #ifdef MERCURYGX2_VDP2_GPU
         else if(!std::strcmp(line,"vgdebug"))mgx_vg_debug=std::atoi(v);
         else if(!std::strcmp(line,"vgforce"))mgx_vg_force=std::atoi(v);
+        else if(!std::strcmp(line,"vgbob"))mgx_vg_bob=std::atoi(v);
 #endif
         else if(!std::strcmp(line,"menu"))autotest.menu=std::atoi(v)!=0;
         else if(!std::strcmp(line,"menu_done"))autotest.menu_done=unsigned(std::atoi(v));
@@ -213,6 +231,24 @@ void autotest_load() {
                     autotest.menu_keys[autotest.menu_key_count++][1]=key.bits;
                 }
             }
+        else if(!std::strcmp(line,"input")) {
+            char path[600];std::snprintf(path,sizeof(path),"%s/%s",MERCURYGX2_BOOT_ROOT,v);
+            if(FILE *in=std::fopen(path,"r")) {
+                char l[64];unsigned fr,b,a;
+                while(std::fgets(l,sizeof(l),in)) {
+                    const int n=std::sscanf(l,"%u,%x,%x",&fr,&b,&a);
+                    if(n<2 || fr>=(1u<<20))continue;
+                    if(autotest_input.size()<=fr)autotest_input.resize(fr+1,0);
+                    autotest_input[fr]=uint16_t(b);
+                    if(n==3) {
+                        if(autotest_axes.size()<=fr)autotest_axes.resize(fr+1,MGX_AXES_CENTRE);
+                        autotest_axes[fr]=a;
+                    }
+                }
+                std::fclose(in);
+            }
+            WHBLogPrintf("AUTOTEST input=%s frames=%u",path,unsigned(autotest_input.size()));
+        }
         else if(!std::strcmp(line,"shots"))
             for(char *t=std::strtok(v,",");t && autotest.shot_count<32;t=std::strtok(nullptr,","))autotest.shots[autotest.shot_count++]=unsigned(std::atoi(t));
     }
@@ -222,7 +258,11 @@ void autotest_load() {
         unsigned(autotest.active),autotest.disc,autotest.region,autotest.ram_auto?"auto/":"",autotest.ram,autotest.frameskip,
         autotest.start_every,autotest.alt_bit,autotest.frames,autotest.shot_count);
 }
+uint32_t autotest_axis(uint64_t frame) {
+    return frame<autotest_axes.size()?autotest_axes[size_t(frame)]:MGX_AXES_CENTRE;
+}
 uint16_t autotest_buttons(uint64_t frame) {
+    if(!autotest_input.empty())return frame<autotest_input.size()?autotest_input[size_t(frame)]:0;
     uint16_t b=0;const unsigned n=autotest.start_every;
     if(frame>600 && n && frame%n<4)b|=1u<<6;
     if(autotest.alt_bit>=0 && frame>600 && n && (frame+n/2)%n<4)b|=uint16_t(1u<<autotest.alt_bit);
@@ -511,6 +551,7 @@ void profile_report(bool force) {
 #ifdef MERCURYGX2_SOUND_DIRECT
      WHBLogPrintf("SOUND DIRECT on=%u samples=%llu entries=%llu exits=%llu src_ppm=%d",s.direct,n(s.direct_samples),n(s.direct_entries),n(s.direct_exits),s.src_ppm);
 #endif
+     if(s.stalls)WHBLogPrintf("SOUND WATCH stalls=%llu restarts=%llu reacquires=%llu reinits=%llu",n(s.stalls),n(s.restarts),n(s.reacquires),n(s.reinits));
      }
 #endif
 #ifdef MERCURYGX2_QUAD_TABLES
@@ -529,6 +570,11 @@ void profile_report(bool force) {
     {/* 80: device wait states charged (cumulative) */
      WHBLogPrintf("SETA WAITS master=%llu slave=%llu",n(mgx_seta_wait_cycles[0]),n(mgx_seta_wait_cycles[1]));}
 #endif
+#ifdef MERCURYGX2_SETA_CORE
+    {/* 0.4.1: code outside work RAM, interpreted */
+     if(mgx_seta_foreign_slices[0] || mgx_seta_foreign_slices[1])
+         WHBLogPrintf("SETA FOREIGN master=%llu slave=%llu",n(mgx_seta_foreign_slices[0]),n(mgx_seta_foreign_slices[1]));}
+#endif
 #ifdef MERCURYGX2_VRAM_TRACK
     {uint64_t v[5]={};mgx_vram_track_stats(v);
      WHBLogPrintf("VRAM TRACK enabled=%u passes=%llu pages=%llu audits=%llu missed=%llu",unsigned(v[0]),n(v[1]),n(v[2]),n(v[3]),n(v[4]));}
@@ -546,6 +592,17 @@ void profile_report(bool force) {
 #ifdef MERCURYGX2_VDP1_ASYNC
     {MgxAsyncStats st{};mgx_async_stats(&st);
      WHBLogPrintf("VDP1 ASYNC jobs=%llu waited=%llu core=%u",n(st.jobs),n(st.waited),st.core);
+#ifdef MERCURYGX2_VDP1_BUDGET
+     /* 0.4.1: draws cut by the VDP1 work limit (lists of garbage) */
+     WHBLogPrintf("VDP1 BUDGET limit=%u cuts=%llu cut_commands=%llu max_uncut=%u",unsigned(mgx_vdp1_budget),
+         n(mgx_vdp1_budget_cuts),n(mgx_vdp1_budget_cut_commands),unsigned(mgx_vdp1_budget_max));
+#endif
+#ifdef MERCURYGX2_VDP1_LATE_READ
+     /* 0.4.1: draw starts that waited for the VDP1's read of the list */
+     WHBLogPrintf("VDP1 LATE cap=%u draws=%llu at_time=%llu early=%llu log_full=%llu undo_bytes=%llu undo_draws=%llu",
+         unsigned(mgx_vdp1_late_cap),n(mgx_vdp1_late_stats[0]),n(mgx_vdp1_late_stats[1]),n(mgx_vdp1_late_stats[2]),
+         n(mgx_vdp1_late_stats[3]),n(mgx_vdp1_late_stats[4]),n(mgx_vdp1_late_stats[5]));
+#endif
 #ifdef MERCURYGX2_VDP1_DIRTY
      WHBLogPrintf("VDP1 SNAPSHOT copied_kib=%llu",n(mercury_vdp1_copied_kib));
 #ifdef MERCURYGX2_VDP1_LANES
@@ -627,6 +684,9 @@ void profile_report(bool force) {
                 n(f),n(per(1)),n(per(2)),n(per(3)),n(per(4)),n(per(5)),n(per(6)),n(per(7)),n(per(8)),
                 n(pf?(pw[8]-last_pw[8])/pf:0),n(pf?(pw[9]-last_pw[9])/pf:0),n(gp[9]-last_gp[9]),n(gp[10]-last_gp[10]),n(gp[11]-last_gp[11]),n(gp[12]-last_gp[12]),n(gp[13]-last_gp[13]),n(gp[14]-last_gp[14]));
             for(int k=0;k<15;++k)last_gp[k]=gp[k];
+            static uint64_t last_di[2];uint64_t di[2];mercury::vdp2_gpu_deint_stats(di); /* 0.4.1 */
+            if(di[0]!=last_di[0])WHBLogPrintf("VDP2 DEINT frames=%llu whole=%llu",n(di[0]-last_di[0]),n(di[1]-last_di[1]));
+            last_di[0]=di[0];last_di[1]=di[1];
         }
 #endif
         for(int k=0;k<10;++k)last_pw[k]=pw[k];
@@ -666,6 +726,9 @@ void profile_report(bool force) {
 }
 #endif
 void log_stop(const mercury::BiosIntegration &bios) {
+    /* 0.4.1: the error first, before the long reports */
+    if(bios.error() && bios.error()[0])
+        WHBLogPrintf("BIOS INTEGRATION error frames=%llu error=%s",static_cast<unsigned long long>(mercury_saturn_frames()),bios.error());
 #ifdef MERCURYGX2_PC_SAMPLE
     mgx_pc_sampler_stop();mgx_pc_sampler_report([](const char *line){WHBLogPrintf("%s",line);},"stop");
 #endif
@@ -996,13 +1059,18 @@ int main() {
             using namespace mercury::ui;
             const auto st=bios.state();
             const uint32_t held=mercury::Menu::buttons(input,true),trig=mercury::Menu::buttons(input,false);
+            mercury::pad_map_set(gui_settings.pad_map); /* 0.4.1: the Controls screen's mapping */
             if(st==mercury::IntegrationState::Running && !gui_paused) {
                 /* 72: - (unused by the Saturn pad) or a touch, on either screen,
                    opens the pause; L3 + R3 too */
                 const uint32_t sticks=B_L3|B_R3;
                 const bool tap=gui_settings.touch && input.touch && !gui_touch_prev; /* 0.3.0: Touch screen setting */
                 if((trig&B_MINUS) || ((held&sticks)==sticks && (trig&sticks)) || tap) {
-                    gui_paused=true;mgx_sound_pause(1);
+                    gui_paused=true;
+#ifdef MERCURYGX2_SOUND
+                    mgx_sound_worker_wait(); /* 0.4.1: no sound job runs while the voices stop */
+#endif
+                    mgx_sound_pause(1);
                     menu.app().enter_pause(gui_action.name);
                     const int saved=mercury_saturn_flush_backup();
                     WHBLogPrintf("MENU pause frame=%llu backup_saved=%d",static_cast<unsigned long long>(mercury_saturn_frames()),saved);
@@ -1017,7 +1085,8 @@ int main() {
                         static unsigned pause_dumps=0;
                         const std::string prefix=gui_paths.app_root+"/logs/pause-"+std::to_string(pause_dumps++%4);
                         const int vg=mgx_vg_dump_last(prefix.c_str()),v1=mercury_saturn_dump_vdp1((prefix+"-vdp1.bin").c_str());
-                        WHBLogPrintf("MENU pause dump=%s vg=%d vdp1=%d",prefix.c_str(),vg,v1);
+                        const int wr=mercury_saturn_dump_wram((prefix+"-wram.bin").c_str()); /* 0.4.1 */
+                        WHBLogPrintf("MENU pause dump=%s vg=%d vdp1=%d wram=%d frame=%llu",prefix.c_str(),vg,v1,wr,static_cast<unsigned long long>(mercury_saturn_frames()));
                     }
 #endif
                 }
@@ -1039,6 +1108,12 @@ int main() {
                     mercury::video_set_fps_overlay(gui_settings.show_fps);
                     menu.cancel_downloads(); /* 72: no cover downloads during a game */
                     WHBLogPrintf("MENU boot game=%s region=%u",a.disc.c_str(),a.region);
+                    {   /* 0.4.1: button mapping (Saturn=Wii U) */
+                        std::string m;
+                        for(unsigned k=0;k<saturn_button_count;++k)
+                            m+=std::string(k?" ":"")+saturn_buttons[k].name+"="+pad_source_key(gui_settings.pad_map[k]);
+                        WHBLogPrintf("PAD MAP %s",m.c_str());
+                    }
                     break;
                 case ActionType::Exit:
                     bios.stop();log_stop(bios);
@@ -1415,11 +1490,22 @@ int main() {
             }
 #endif
 #ifdef MERCURYGX2_CART_AUTO
-            if(ram_mib==mercury::BootSelection::RamAuto) {
-                char product[11]={};int known=0;
-                const int found=boot_disc && mgx_disc_product_id(boot_disc,product);
-                ram_mib=found?mgx_cart_auto_mib(product,&known):0;
-                WHBLogPrintf("CART AUTO product=%s listed=%u RAM_MiB=%u",found?product:"UNKNOWN",unsigned(known),ram_mib);
+            {
+                char product[11]={},peripherals[17]={};
+                const int found=boot_disc && mgx_disc_ip_fields(boot_disc,product,peripherals);
+                if(ram_mib==mercury::BootSelection::RamAuto) {
+                    int known=0;
+                    ram_mib=found?mgx_cart_auto_mib(product,&known):0;
+                    WHBLogPrintf("CART AUTO product=%s listed=%u RAM_MiB=%u",found?product:"UNKNOWN",unsigned(known),ram_mib);
+                }
+                /* 0.4.1: games that need the SH-2 cache model */
+                const int cache=found && mgx_cache_auto(product);
+                mercury_saturn_set_sh2_cache(cache);
+                if(cache)WHBLogPrintf("CACHE AUTO product=%s sh2_cache=1",product);
+                /* 0.4.1: games that list the 3D Control Pad get it in analog mode */
+                const int analog=found && mgx_pad_analog_auto(peripherals);
+                mercury_saturn_set_pad_analog(analog);
+                WHBLogPrintf("PAD AUTO product=%s peripherals=%s pad=%s",found?product:"UNKNOWN",peripherals[0]?peripherals:"-",analog?"3D_ANALOG":"STANDARD");
             }
 #endif
             WHBLogPrintf("SATURN DISC boot bios=%s region=%u RAM_MiB=%u image=%s quickload=OFF",boot_bios,boot_region,ram_mib,boot_disc?boot_disc:"EMPTY");
@@ -1462,6 +1548,20 @@ int main() {
 #ifdef MERCURYGX2_LOG_WORKER
         mercury::watch_beat(uint32_t(mercury_saturn_frames()),2); /* 2: emulating a frame */
 #endif
+        {   /* 0.4.1: the 3D Control Pad's thumb stick and triggers (games
+               that list it in their IP.BIN; otherwise ignored by the core) */
+            uint32_t axes=mercury::pad_axes(input,mercury::pad_buttons(input));
+#ifdef MERCURYGX2_MATCH_TRACE
+            if(mercury_saturn_pad_analog())mgx_match_axes(axes);
+#endif
+#ifdef MERCURYGX2_CPU_COST
+            if(benchmark.active)axes=MGX_AXES_CENTRE;
+#endif
+#ifdef MERCURYGX2_AUTOTEST
+            if(autotest.started && !autotest.finished && !autotest.menu && !autotest_input.empty())axes=autotest_axis(mercury_saturn_frames()+1);
+#endif
+            mercury_saturn_set_axes(axes);
+        }
 #ifdef MERCURYGX2_CPU_COST
         bios.tick(benchmark.active?0:mercury::pad_buttons(input));
 #else
@@ -1473,6 +1573,16 @@ int main() {
 #endif
 #ifdef MERCURYGX2_LOG_WORKER
         mercury::watch_beat(uint32_t(mercury_saturn_frames()),3); /* 3: after the frame (video, present) */
+#endif
+#ifdef MERCURYGX2_SOUND
+        /* 0.4.1: AX output watchdog (sound_ax.h), with no sound job running */
+        if(bios.state()==mercury::IntegrationState::Running && !gui_paused) {
+            mgx_sound_worker_wait();
+            unsigned play=0;int running=0;
+            const int level=mgx_sound_watch(&play,&running);
+            if(level)WHBLogPrintf("SOUND STALL frame=%llu level=%d play=%u running=%d",
+                static_cast<unsigned long long>(mercury_saturn_frames()),level,play,running);
+        }
 #endif
         const auto elapsed=OSGetSystemTime()-start;
 #if defined(MERCURYGX2_FRAME_SKIP) && defined(MERCURYGX2_MATCH_TRACE)

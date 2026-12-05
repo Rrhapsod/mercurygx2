@@ -42,6 +42,12 @@ bool Settings::load(const std::string &path) {
         else if(key == "aspect") aspect=number(value, aspect, 1);
         else if(key == "update_test") update_test=number(value, update_test, 1) != 0;
         else if(key == "last_game") last_game=value;
+        else
+            for(unsigned k=0;k < saturn_button_count;++k)
+                if(key == saturn_buttons[k].key) {
+                    const unsigned src=pad_source_parse(value.c_str());
+                    if(src < pad_menu_sources) pad_map[k]=uint8_t(src);
+                }
     }
     std::fclose(f);
     return true;
@@ -57,6 +63,7 @@ bool Settings::save(const std::string &path) const {
     std::fprintf(f, "clean_names=%u\n", clean_names ? 1u : 0u);
     std::fprintf(f, "show_fps=%u\ntouch=%u\naspect=%u\n", show_fps ? 1u : 0u, touch ? 1u : 0u, aspect);
     if(update_test) std::fprintf(f, "update_test=1\n");
+    for(unsigned k=0;k < saturn_button_count;++k) std::fprintf(f, "%s=%s\n", saturn_buttons[k].key, pad_source_key(pad_map[k]));
     std::fprintf(f, "last_game=%s\n", last_game.c_str());
     const bool ok=std::fflush(f) == 0;
     std::fclose(f);

@@ -34,6 +34,7 @@
 #define MGX_IDLE_MAX_READS 64u
 #define MGX_IDLE_MAX_PCS 256u
 
+#include "regs16.h"
 typedef struct {uint32_t r[16],pr,gbr;uint32_t t;} MgxIdleRegs;
 typedef struct {uint32_t a;uint32_t v;uint8_t size;} MgxIdleAccess;
 typedef struct {
@@ -237,7 +238,7 @@ static inline int mgx_idle_pass(MgxIdlePass *p,uint32_t head) {
     return 0;
 }
 static inline int mgx_idle_regs_equal(const MgxIdleRegs *a,const MgxIdleRegs *b) {
-    return !memcmp(a->r,b->r,sizeof(a->r)) && a->pr==b->pr && a->gbr==b->gbr && (a->t!=0)==(b->t!=0);
+    return mgx_regs16_equal(a->r,b->r) && a->pr==b->pr && a->gbr==b->gbr && (a->t!=0)==(b->t!=0);
 }
 /* Cached idle loop still idle: same head and state, every value it read and
  * wrote unchanged in memory. */
@@ -261,9 +262,10 @@ static inline int mgx_idle_check(const MgxIdleBus *bus,uint32_t head,const MgxId
     const unsigned slot=0;
 #endif
     MgxIdlePass *const a=&pa[slot],*const b=&pb[slot];
-    memset(a,0,sizeof(*a));a->bus=bus;a->s=*s0;
+    /* only the counters and links: the arrays are read up to their counts */
+    a->nw=a->nr=a->npc=0;a->base=NULL;a->nbase=0;a->changed=0;a->bus=bus;a->s=*s0;
     if(!mgx_idle_pass(a,head))return 0;
-    memset(b,0,sizeof(*b));b->bus=bus;b->s=a->s;b->base=a->w;b->nbase=a->nw;
+    b->nw=b->nr=b->npc=0;b->changed=0;b->bus=bus;b->s=a->s;b->base=a->w;b->nbase=a->nw;
     if(!mgx_idle_pass(b,head) || b->changed || !mgx_idle_regs_equal(&a->s,&b->s))return 0;
     *s1=a->s;memcpy(w1,a->w,a->nw*sizeof(*w1));*nw1=a->nw;
     if(pcs && npcs) {memcpy(pcs,b->pcs,b->npc*sizeof(*pcs));*npcs=b->npc;}

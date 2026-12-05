@@ -127,12 +127,24 @@ void log_handler(const char* line) {
 #ifdef MERCURYGX2_LOG_WORKER
     if(writer_live) {
         const unsigned n=unsigned(std::strlen(line));
-        OSLockMutex(&ring_mutex);
-        if(ring_fill[ring_cur]+n+1<=ring_bytes) {
-            std::memcpy(ring[ring_cur]+ring_fill[ring_cur],line,n);ring[ring_cur][ring_fill[ring_cur]+n]='\n';ring_fill[ring_cur]+=n+1;
-        } else ++ring_dropped;
-        OSUnlockMutex(&ring_mutex);
-        return;
+        for(unsigned attempt=0;;++attempt) {
+            OSLockMutex(&ring_mutex);
+            if(ring_fill[ring_cur]+n+1<=ring_bytes) {
+                std::memcpy(ring[ring_cur]+ring_fill[ring_cur],line,n);ring[ring_cur][ring_fill[ring_cur]+n]='\n';ring_fill[ring_cur]+=n+1;
+                OSUnlockMutex(&ring_mutex);
+                return;
+            }
+            if(attempt || n+1>ring_bytes) {++ring_dropped;OSUnlockMutex(&ring_mutex);return;}
+            OSUnlockMutex(&ring_mutex);
+            /* 0.4.1: a full ring (the report at a game's stop, thousands of
+               lines) is written out here instead of dropping lines: physical
+               85 lost the error message of a stop that way. The file lock
+               first, so the writer thread is not in the middle of a buffer
+               (coreinit mutexes are recursive; drain takes both). */
+            OSLockMutex(&file_mutex);
+            drain(false);
+            OSUnlockMutex(&file_mutex);
+        }
     }
 #endif
     if (!logfile) return;

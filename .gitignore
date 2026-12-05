@@ -49,6 +49,7 @@
 !/src/core/integration/disc_image.h
 !/src/core/integration/gpu_compositor.h
 !/src/core/integration/idle_loop.h
+!/src/core/integration/regs16.h
 !/src/core/integration/jit_arena.h
 !/src/core/integration/match_skip.h
 !/src/core/integration/match_trace.h
@@ -155,6 +156,7 @@
 !/src/ui/logo.cpp
 !/src/ui/logo.h
 !/src/ui/moon_sprite.inc
+!/src/ui/pad_map.h
 !/src/ui/settings.cpp
 !/src/ui/settings.h
 !/src/ui/text.h

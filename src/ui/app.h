@@ -55,7 +55,7 @@ public:
     void show_error(const std::string &title, const std::string &message);
     void set_clock(int hour, int minute);
     void back_to_list();     // after a game ends
-    bool in_game_screen() const {return screen_ == Screen::Pause;}
+    bool in_game_screen() const {return screen_ == Screen::Pause || (screen_ == Screen::Controls && controls_return_ == Screen::Pause);}
     // 72: cover downloads (done by the platform): names of the listed games
     // (file names without .cue), progress text for Settings, new files on SD.
     std::vector<std::string> game_names() const;
@@ -68,7 +68,7 @@ public:
     void set_update_notice(const std::string &notice);
 
 private:
-    enum class Screen {Splash, Browser, Settings, Folder, About, Pause, Dialog, Starting};
+    enum class Screen {Splash, Browser, Settings, Folder, About, Pause, Dialog, Starting, Controls};
     struct Hit {Rect r;int id;int arg;};
     Font &font_;
     Settings &settings_;
@@ -82,6 +82,10 @@ private:
     bool background_ready_=false, sky_ready_=false, dirty_=true, welcome_=false, settings_changed_=false;
     double time_=0, splash_=0, anim_=0;
     int selected_=0, focus_=0, pause_focus_=0, folder_focus_=0, folder_top_=0;
+    // 0.4.1: Controls screen (button remapping), opened from Settings or the pause
+    int controls_focus_=0;
+    bool capturing_=false;            // waiting for the Wii U button of the focused Saturn button
+    Screen controls_return_=Screen::Settings;
     float scroll_=0;                 // carousel position / grid and list first row (animated)
     std::string clock_, dialog_title_, dialog_text_, pause_game_, starting_name_, cover_status_, update_status_, update_notice_;
     std::string folder_path_;
@@ -124,6 +128,8 @@ private:
     Action settings_screen(uint32_t nav);
     Action folder_screen(uint32_t nav);
     Action pause_screen(uint32_t nav);
+    Action controls_screen(uint32_t nav, const UiInput &in);
+    void open_controls(Screen from);
     void open_folder(const std::string &path);
     bool on_usb(const std::string &path) const;
     const std::string &root_of(const std::string &path) const;
@@ -148,6 +154,7 @@ private:
     void draw_folder(Canvas &c);
     void draw_about(Canvas &c);
     void draw_pause(Canvas &c);
+    void draw_controls(Canvas &c);
     void draw_dialog(Canvas &c);
     void draw_splash(Canvas &c);
     void draw_arrow(Canvas &c, int cx, int cy, int size, bool right, Color color);

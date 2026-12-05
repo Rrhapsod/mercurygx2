@@ -12,8 +12,13 @@ void match_report() {
 #endif
         WHBLogPrintf("INPUT begin version=1 session=%u first_frame=%llu frames=%u overflow=%u",unsigned(session),
             static_cast<unsigned long long>(first),unsigned(count),unsigned(overflow));
+        /* 0.4.1: analog sessions add the 3D Control Pad axes (0xXXYYRRLL) */
+        const uint32_t *a=mgx_match_input_axes();
         for(uint32_t k=0;k<count;++k)
-            if(!k || b[k]!=b[k-1])WHBLogPrintf("INPUT session=%u frame=%llu buttons=%04x",unsigned(session),static_cast<unsigned long long>(first+k),unsigned(b[k]));
+            if(a) {
+                if(!k || b[k]!=b[k-1] || a[k]!=a[k-1])WHBLogPrintf("INPUT session=%u frame=%llu buttons=%04x axes=%08x",unsigned(session),
+                    static_cast<unsigned long long>(first+k),unsigned(b[k]),unsigned(a[k]));
+            } else if(!k || b[k]!=b[k-1])WHBLogPrintf("INPUT session=%u frame=%llu buttons=%04x",unsigned(session),static_cast<unsigned long long>(first+k),unsigned(b[k]));
 #ifdef MERCURYGX2_LOG_BATCH
         mercury::storage_log_batch(false);
 #endif

@@ -104,8 +104,29 @@ u32 mercury_vdp2_dirty[16];
 #else
 #define MGX_VDP2_SNAP_DIRTY(a) ((void)0)
 #endif
+#ifdef MERCURYGX2_VDP2_REGLOG
+/* Test-only (PPC replay): VDP2 VRAM writes in frames MGX_VDP2_REGLOG=a:b,
+ * as per-line counts of written 2 KiB pages ("V2V f= line= page:count ..."). */
+#include <stdio.h>
+extern unsigned long long mercury_saturn_frames(void);
+int mgx_v2v_cpu = 2; /* 0 master, 1 slave, 2 other (DMA) */
+static void MgxVdp2VramLog(u32 addr) {
+   static long a = -2, b = -1, lf = -1; static int ll = -1; static unsigned cnt[3*256];
+   if (a == -2) { const char *e = getenv("MGX_VDP2_REGLOG"); a = -1; if (e) sscanf(e, "%ld:%ld", &a, &b); }
+   const long f = (long)mercury_saturn_frames(); const int l = (int)yabsys.LineCount;
+   if (f != lf || l != ll) {
+      if (lf >= 0) { int any = 0; for (int k = 0; k < 3*256; ++k) if (cnt[k]) { if (!any) fprintf(stderr, "V2V f=%ld line=%d", lf, ll); any = 1; fprintf(stderr, " %c%05x:%u", "MSD"[k >> 8], (k & 255) << 11, cnt[k]); cnt[k] = 0; } if (any) fputc('\n', stderr); }
+      lf = (f >= a && f <= b) ? f : -1; ll = l;
+   }
+   if (lf >= 0) ++cnt[mgx_v2v_cpu * 256 + ((addr >> 11) & 0xFF)];
+}
+#define MGX_V2V_LOG(a) MgxVdp2VramLog(a)
+#else
+#define MGX_V2V_LOG(a) ((void)0)
+#endif
 void FASTCALL Vdp2RamWriteByte(u32 addr, u8 val) {
    addr &= 0x7FFFF;
+   MGX_V2V_LOG(addr);
    MGX_VDP2_SNAP_DIRTY(addr);
    MGX_VRAM_DIRTY(addr,1);
    T1WriteByte(Vdp2Ram, addr, val);
@@ -115,6 +136,7 @@ void FASTCALL Vdp2RamWriteByte(u32 addr, u8 val) {
 
 void FASTCALL Vdp2RamWriteWord(u32 addr, u16 val) {
    addr &= 0x7FFFF;
+   MGX_V2V_LOG(addr);
    MGX_VDP2_SNAP_DIRTY(addr);
 #ifndef MERCURYGX2_VRAM_TRACK_MUTANT
    MGX_VRAM_DIRTY(addr,2);
@@ -126,6 +148,7 @@ void FASTCALL Vdp2RamWriteWord(u32 addr, u16 val) {
 
 void FASTCALL Vdp2RamWriteLong(u32 addr, u32 val) {
    addr &= 0x7FFFF;
+   MGX_V2V_LOG(addr);
    MGX_VDP2_SNAP_DIRTY(addr);
    MGX_VRAM_DIRTY(addr,4);
    T1WriteLong(Vdp2Ram, addr, val);
@@ -205,19 +228,37 @@ u32 FASTCALL Sh2Vdp2RamReadLong(SH2_struct *sh, u32 addr) {
 //////////////////////////////////////////////////////////////////////////////
 
 void FASTCALL Sh2Vdp2RamWriteByte(SH2_struct *sh, u32 addr, u8 val) {
+#ifdef MERCURYGX2_VDP2_REGLOG
+   mgx_v2v_cpu = sh == SSH2;
+#endif
    Vdp2RamWriteByte(addr, val);
+#ifdef MERCURYGX2_VDP2_REGLOG
+   mgx_v2v_cpu = 2;
+#endif
 }
 
 //////////////////////////////////////////////////////////////////////////////
 
 void FASTCALL Sh2Vdp2RamWriteWord(SH2_struct *sh, u32 addr, u16 val) {
+#ifdef MERCURYGX2_VDP2_REGLOG
+   mgx_v2v_cpu = sh == SSH2;
+#endif
    Vdp2RamWriteWord(addr, val);
+#ifdef MERCURYGX2_VDP2_REGLOG
+   mgx_v2v_cpu = 2;
+#endif
 }
 
 //////////////////////////////////////////////////////////////////////////////
 
 void FASTCALL Sh2Vdp2RamWriteLong(SH2_struct *sh, u32 addr, u32 val) {
+#ifdef MERCURYGX2_VDP2_REGLOG
+   mgx_v2v_cpu = sh == SSH2;
+#endif
    Vdp2RamWriteLong(addr, val);
+#ifdef MERCURYGX2_VDP2_REGLOG
+   mgx_v2v_cpu = 2;
+#endif
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -380,6 +421,10 @@ void Vdp2Reset(void) {
 //////////////////////////////////////////////////////////////////////////////
 
 void Vdp2VBlankIN(void) {
+#ifdef MERCURYGX2_VDP1_LATE_READ
+   { extern int mgx_vdp1_late_pending; extern void MercuryVdp1LateRun(void);
+     if (mgx_vdp1_late_pending) MercuryVdp1LateRun(); } /* a waiting draw before the frame change */
+#endif
    VIDCore->Vdp2DrawEnd();
    /* this should be done after a frame change or a plot trigger */
    Vdp1Regs->COPR = 0;
@@ -474,6 +519,38 @@ void SpeedThrottleDisable(void) {
 
 //////////////////////////////////////////////////////////////////////////////
 
+#ifdef MERCURYGX2_VDP2_VBLANK_LINES
+/* 98: the image is drawn here, at VBLANK-OUT, before its lines are shown,
+ * from the registers now and the per-line copies (Vdp2Lines) of the
+ * previous image (raster effects repeat from image to image). A register
+ * written during VBLANK applies to the whole next image on the console, but
+ * the copies still held the old value: Gex flips its map page (MPABN, read
+ * per line) and moves the scroll (read from the registers) together in its
+ * VBLANK handler, so the first image after each page flip used the new
+ * scroll with the old page and the scenery jumped 32 pixels for an image.
+ * Now a register that changed since the previous image's start takes its
+ * new value on every line that held the previous start value; lines a
+ * raster effect had changed keep theirs. Per 16-bit word of the registers. */
+static Vdp2 mgx_vblank_start; /* the registers at the previous VBLANK-OUT */
+static int mgx_vblank_start_ok;
+static void Vdp2VBlankLines(void)
+{
+   enum { W = sizeof(Vdp2) / 2 };
+   const u16 *now = (const u16 *)Vdp2Regs, *was = (const u16 *)&mgx_vblank_start;
+   unsigned k, y;
+   if (mgx_vblank_start_ok)
+      for (k = 0; k < W; ++k) {
+         if (now[k] == was[k]) continue;
+         for (y = 0; y < 270; ++y) {
+            u16 *w = (u16 *)(Vdp2Lines + y) + k;
+            if (*w == was[k]) *w = now[k];
+         }
+      }
+   memcpy(&mgx_vblank_start, Vdp2Regs, sizeof(Vdp2));
+   mgx_vblank_start_ok = 1;
+}
+#endif
+
 void Vdp2VBlankOUT(void) {
    static int framestoskip = 0;
    static int framesskipped = 0;
@@ -502,6 +579,9 @@ void Vdp2VBlankOUT(void) {
       saved = NULL;
    }
 
+#ifdef MERCURYGX2_VDP2_VBLANK_LINES
+   Vdp2VBlankLines();
+#endif
    VIDCore->Vdp2DrawStart();
 
 #ifdef MERCURYGX2_VDP1_DRAW_ON_SWAP

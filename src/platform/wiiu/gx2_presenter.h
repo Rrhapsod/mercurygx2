@@ -3,6 +3,11 @@
 #include <cstdint>
 namespace mercury {
 constexpr unsigned gpu_footer_width=832, gpu_footer_height=16;
+/* 0.4.1: the footer pixels changed since the presenter last copied them
+   (video_draw_frame sets it; init sets it). Physical 84: the 53 KB footer was
+   cleared, drawn, copied and flushed every frame (~2-3% of the emulation core)
+   for a text that changes twice a second. */
+extern bool gpu_footer_dirty;
 bool gpu_presenter_init();
 // Must follow the previous WHBGfxFinishRender/DrawDone. Copies borrowed bytes.
 bool gpu_presenter_prepare(const uint8_t *rgba,unsigned width,unsigned height,const uint8_t *footer);

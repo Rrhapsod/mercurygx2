@@ -25,6 +25,12 @@ void seta_close(void);
 void seta_bind_ram(u8 *high,u8 *low,u8 *bios);
 #endif
 int seta_run(SH2 *cpu,unsigned cycles);
+/* 0.4.1: code outside BIOS and work RAM (The House of the Dead runs functions
+ * from VDP1 RAM). A block that would start there is not compiled: generation
+ * returns the exit, the slice ends at that PC with seta_foreign set, and the
+ * caller runs the rest of the slice on the interpreter. */
+int seta_fetchable(u32 pc);
+extern int seta_foreign;
 void seta_invalidate(u32 address,unsigned bytes);
 void seta_flush(void);
 SetaStats seta_stats(void);

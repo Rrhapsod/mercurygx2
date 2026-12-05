@@ -1626,6 +1626,12 @@ u32 _jit_GenBlock(u32 addr)
 {
 	//Pass 0, check instructions and decode one by one:
 	u32 blk;
+	/* MercuryGX2 0.4.1: a block outside the compiled areas (VDP1 RAM code)
+	   ends the slice here; seta_core.c interprets it (runtime.h) */
+	if (!seta_fetchable(addr)) {
+		seta_foreign = 1;
+		return (u32) jit_exit;
+	}
 	pc_prev_unreached = addr;
 	u32 curr_cycles = 0;
 	u32 curr_pc = addr;

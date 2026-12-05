@@ -29,8 +29,17 @@ void mercury_saturn_set_line_slices(int enabled);
 #ifdef MERCURYGX2_SH2_BOOST
 /* Master SH-2 clock in percent (100..200), applied from the next deciline. */
 void mercury_saturn_set_sh2_boost(unsigned pct);
+void mercury_saturn_set_sh2_cache(int enabled); /* 0.4.1: SH-2 cache model with Seta (next boot) */
 #endif
 int mercury_saturn_frame(uint16_t pad_buttons);
+/* 0.4.1: port 1 is a 3D Control Pad in analog mode from the next boot
+ * (otherwise the standard pad). Axes, packed 0xXXYYRRLL: thumb X and Y
+ * (0x80 centre, 0 = left/up), right and left trigger (0 released); applied
+ * to the next frame's packet. Ignored with the standard pad. */
+void mercury_saturn_set_pad_analog(int enabled);
+int mercury_saturn_pad_analog(void);
+void mercury_saturn_set_axes(uint32_t axes);
+#define MGX_AXES_CENTRE 0x80800000u
 #ifdef MERCURYGX2_INPUT37
 typedef struct {
     uint32_t packet_reads, start_reads, direct_reads;
@@ -68,6 +77,7 @@ int mercury_saturn_flush_backup(void);
 #ifdef MERCURYGX2_PAUSE_DUMP
 /* 81: VDP1 registers, RAM and front framebuffer at a pause (diagnosis) */
 int mercury_saturn_dump_vdp1(const char *path);
+int mercury_saturn_dump_wram(const char *path); /* 0.4.1 */
 int mgx_vg_dump_last(const char *prefix); /* vdp2_gpu.cpp */
 #endif
 #ifdef MERCURYGX2_SCSP_TRACE

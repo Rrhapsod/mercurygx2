@@ -30,6 +30,7 @@
 #endif
 
 namespace mercury {
+bool gpu_footer_dirty=true;
 namespace {
 WHBGfxShaderGroup shaders{};
 GX2Texture frame{}, footer{};
@@ -39,7 +40,7 @@ void *frame_memory=nullptr, *fetch_memory=nullptr, *vertices=nullptr;
 unsigned frame_capacity=0, frame_alignment=0;
 bool ready=false;
 #ifdef MERCURYGX2_VDP2_GPU
-void *vg_vertices=nullptr;unsigned vg_quad_w=0,vg_quad_h=0;bool vg_frame=false; // frame quad with the VDP2 target's texcoords
+void *vg_vertices=nullptr;unsigned vg_quad_w=0,vg_quad_h=0,vg_quad_field=0;bool vg_frame=false; // frame quad with the VDP2 target's texcoords
 #endif
 #ifdef MERCURYGX2_RENDERER26
 bool frame_gpu_owned=false,copy_pending=false;
@@ -143,6 +144,7 @@ bool gpu_presenter_init() {
     if(!footer.surface.image)goto fail;
     std::memset(frame_memory,0,frame_capacity);
     std::memset(footer.surface.image,0,footer.surface.imageSize);
+    gpu_footer_dirty=true;
     GX2InitTextureRegs(&footer);
     GX2InitSampler(&sampler,GX2_TEX_CLAMP_MODE_CLAMP,GX2_TEX_XY_FILTER_MODE_POINT);
 #ifdef MERCURYGX2_GUI
@@ -175,17 +177,25 @@ bool gpu_presenter_prepare(const uint8_t *rgba,unsigned width,unsigned height,co
 #ifndef MERCURYGX2_VG_CHECK
     if(const GX2Texture *image=vdp2_gpu_frame(&vg_w,&vg_h)) {
         borrowed_frame=image;vg_frame=true;
-        if(vg_w!=vg_quad_w || vg_h!=vg_quad_h) { // texcoords select the image inside the target
+        const unsigned field=vdp2_gpu_field();
+        if(vg_w!=vg_quad_w || vg_h!=vg_quad_h || field!=vg_quad_field) { // texcoords select the image inside the target
             float q[sizeof(quad)/sizeof(float)];std::memcpy(q,quad,sizeof(quad));
-            for(unsigned v=0;v<4;++v) {q[v*8+6]*=float(vg_w)/float(image->surface.width);q[v*8+7]*=float(vg_h)/float(image->surface.height);}
+            /* 0.4.1: a bob field row k is display line 2k (even field) or
+               2k+1 (odd field), but stretched it is centred on 2k+1 for both:
+               a quarter row up for the even field, down for the odd one. */
+            const float shift=field==1?0.25f:field==2?-0.25f:0.f;
+            for(unsigned v=0;v<4;++v) {q[v*8+6]*=float(vg_w)/float(image->surface.width);q[v*8+7]=(q[v*8+7]*float(vg_h)+shift)/float(image->surface.height);}
             std::memcpy(vg_vertices,q,sizeof(q));
             GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER,vg_vertices,sizeof(q));
-            vg_quad_w=vg_w;vg_quad_h=vg_h;
+            vg_quad_w=vg_w;vg_quad_h=vg_h;vg_quad_field=field;
         }
-        auto *text_dst=static_cast<uint8_t *>(footer.surface.image);
-        for(unsigned y=0;y<gpu_footer_height;++y)
-            std::memcpy(text_dst+size_t(y)*footer.surface.pitch*4,text+size_t(y)*gpu_footer_width*4,gpu_footer_width*4);
-        GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE,footer.surface.image,footer.surface.imageSize);
+        if(gpu_footer_dirty) {
+            auto *text_dst=static_cast<uint8_t *>(footer.surface.image);
+            for(unsigned y=0;y<gpu_footer_height;++y)
+                std::memcpy(text_dst+size_t(y)*footer.surface.pitch*4,text+size_t(y)*gpu_footer_width*4,gpu_footer_width*4);
+            GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE,footer.surface.image,footer.surface.imageSize);
+            gpu_footer_dirty=false;
+        }
         return true;
     }
 #endif
@@ -283,10 +293,13 @@ bool gpu_presenter_prepare(const uint8_t *rgba,unsigned width,unsigned height,co
         }
     }
 #endif
-    auto *text_dst=static_cast<uint8_t *>(footer.surface.image);
-    for(unsigned y=0;y<gpu_footer_height;++y)
-        std::memcpy(text_dst+size_t(y)*footer.surface.pitch*4,text+size_t(y)*gpu_footer_width*4,gpu_footer_width*4);
-    GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE,footer.surface.image,footer.surface.imageSize);
+    if(gpu_footer_dirty) {
+        auto *text_dst=static_cast<uint8_t *>(footer.surface.image);
+        for(unsigned y=0;y<gpu_footer_height;++y)
+            std::memcpy(text_dst+size_t(y)*footer.surface.pitch*4,text+size_t(y)*gpu_footer_width*4,gpu_footer_width*4);
+        GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE,footer.surface.image,footer.surface.imageSize);
+        gpu_footer_dirty=false;
+    }
     return true;
 }
 #ifdef MERCURYGX2_RENDERER26

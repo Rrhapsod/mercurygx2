@@ -3,6 +3,7 @@
  * app folder on the SD card. Unknown keys are ignored, missing keys keep the
  * defaults, so files from older versions keep working. */
 #pragma once
+#include "ui/pad_map.h"
 #include <string>
 
 namespace mercury::ui {
@@ -20,6 +21,7 @@ struct Settings {
     bool touch=true;         // 0.3.0: GamePad touch screen (menus and the touch that opens the pause)
     bool update_test=false;  // 0.3.0, settings.cfg only: offer the latest release even if not newer (tests the updater)
     std::string last_game;   // path of the last game started (cursor position)
+    PadMap pad_map=default_pad_map; // 0.4.1: Wii U button of each Saturn button (pad_a=A ... pad_start=PLUS)
 
     bool load(const std::string &path);
     bool save(const std::string &path) const;

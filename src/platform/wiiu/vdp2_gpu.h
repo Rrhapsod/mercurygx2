@@ -4,12 +4,21 @@
 #include <gx2/texture.h>
 extern int mgx_vg_debug;
 extern int mgx_vg_force;
+extern int mgx_vg_bob;
+#include <cstdint>
 namespace mercury {
 bool vdp2_gpu_init();
 /* Inside the frame's render, before the TV/DRC targets: draws the latest
  * described image, if any; returns the texture to present (or null). The
  * texture is 704x512; the image is its top-left width x height. */
 const GX2Texture *vdp2_gpu_frame(unsigned *width, unsigned *height);
+/* 0.4.1: the field of the last image (bob deinterlace): 0 whole image, 1 the
+ * field of the even display lines, 2 of the odd ones. The presenter places
+ * them half a field line apart (they were drawn at the same height, so the
+ * picture moved one line up and down every frame: Fighters Megamix shook). */
+unsigned vdp2_gpu_field();
+/* 0.4.1: interlaced pictures made whole, of which with both earlier fields usable (log). */
+void vdp2_gpu_deint_stats(uint64_t out[2]);
 struct Vdp2GpuStats {unsigned begins, submits, images, described, waits; bool ready; unsigned checks, checks_bad; const char *mode;};
 /* GPU path in use (self-test passed, not withdrawn by the image checks) and
  * the chosen byte-order configuration (log, footer). */

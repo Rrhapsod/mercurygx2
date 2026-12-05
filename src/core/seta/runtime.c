@@ -5,6 +5,7 @@
 #include "fastpath.h"
 #endif
 #include <string.h>
+#include <stddef.h>
 #ifdef MERCURYGX2_SETA_CODE_MAP
 /* MercuryGX2 (GPL-2.0-only): compiled-source map in 32-byte units instead of
  * 256-byte pages, so data next to code (literal pools, work variables) keeps
@@ -347,6 +348,8 @@ int seta_run(SH2 *cpu,unsigned cycles) {
 }
 SetaStats seta_stats(void) {return stats;}
 u16 *sh2_GetPCAddr(u32 pc) {(void)pc;return instructions;}
+int seta_foreign;
+int seta_fetchable(u32 pc) {u16 op=0;return bus.fetch && bus.fetch(bus.opaque,pc,&op);}
 u16 seta_fetch(u32 pc) {
  u16 op=0;if(!bus.fetch(bus.opaque,pc,&op)) {stats.fault_address=pc;fail();}
  return op;
@@ -390,6 +393,15 @@ int mgx_seta_read_pages(int k,u32 *a,unsigned long long *n) {if(k<0 || k>=4096 |
 #define WU_BEGIN
 #define WU_END(a)
 #endif
+#ifdef MERCURYGX2_SETA_RAM_WAITS
+/* 98: work RAM stores wait for the bus (write-through cache): +2 cycles high,
+ * +7 low work RAM, as Mednafen's SH7095 timing; jit_code.S charges the same
+ * in its fast path (it reads SH2.cycles at offset 100). */
+_Static_assert(offsetof(SH2,cycles)==100,"jit_code.S JIT_RAM_WAIT offset");
+#define RAM_WAIT(a) do { if(sh_ctx) sh_ctx->cycles+=((((a)>>25)&7)==3)?2:7; } while(0)
+#else
+#define RAM_WAIT(a) ((void)0)
+#endif
 static void write_value(u32 a,unsigned n,u32 v) {
  WU_BEGIN
 #ifdef MERCURYGX2_SLAVE_CORE
@@ -401,7 +413,7 @@ static void write_value(u32 a,unsigned n,u32 v) {
 #ifdef MERCURYGX2_FAST_RAM
  if(!(a&(n-1))) {
   u8 *p=seta_ram_pointer(&ram,a,1);
-  if(p) {seta_ram_write(p,n,v);seta_invalidate(a,n);WU_END(a) return;}
+  if(p) {seta_ram_write(p,n,v);seta_invalidate(a,n);RAM_WAIT(a);WU_END(a) return;}
  }
 #endif
  if((a&(n-1)) || !bus.write(bus.opaque,a,n,v)) {stats.fault_address=a;fail();return;}

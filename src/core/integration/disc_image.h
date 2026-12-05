@@ -22,9 +22,16 @@ int mgx_chd_ip(const char *path,unsigned char out[256]);
 /* Product number (IP.BIN offset 0x20, trailing spaces removed) of a CUE image,
  * read with this drive's own parser before the core starts. 1 on success. */
 int mgx_disc_product_id(const char *cue_path,char out[11]);
+/* 0.4.1: product number and compatible peripherals (IP.BIN 0x50, trailing
+ * spaces removed; peripherals may be NULL). 1 when the product was read. */
+int mgx_disc_ip_fields(const char *cue_path,char product[11],char peripherals[17]);
+/* 0.4.1: 1 when the peripherals field lists the 3D Control Pad ('E'). */
+int mgx_pad_analog_auto(const char *peripherals);
 /* Expansion cart for a product number: Mednafen's cart database plus the IDs
  * listed by Seta GX. 0, 1 or 4 MiB; *known=0 when the game is not listed. */
 unsigned mgx_cart_auto_mib(const char *product,int *known);
+/* 0.4.1: 1 when the game needs the SH-2 cache model (disc_image.c list). */
+int mgx_cache_auto(const char *product);
 #endif
 
 #ifdef __cplusplus

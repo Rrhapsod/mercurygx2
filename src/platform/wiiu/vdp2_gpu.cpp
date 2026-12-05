@@ -57,7 +57,8 @@ Packet packets[packet_count];
 Packet *ready_queue[packet_count]{};unsigned ready_count=0; // submitted, not drawn yet (in order)
 }
 int mgx_vg_debug=0; // AUTOTEST diagnostics (autotest.txt vgdebug=)
-int mgx_vg_force=0;  // AUTOTEST (autotest.txt vgforce=): 1 plain+texture swap, 2 shader swap, 3 CPU renderer, 4 switch to it at the 2nd check
+int mgx_vg_force=0;
+int mgx_vg_bob=0;    // AUTOTEST (autotest.txt vgbob=1): interlace shown as on the console (bob + deinterlace)  // AUTOTEST (autotest.txt vgforce=): 1 plain+texture swap, 2 shader swap, 3 CPU renderer, 4 switch to it at the 2nd check
 namespace {
 struct Pass {
     WHBGfxShaderGroup group{};
@@ -65,7 +66,7 @@ struct Pass {
     int vs_size=-1, ps_hdr=-1, vs_hdr=-1, ps_dbg=-1;
     int ps_tex[12], vs_tex[4];
 };
-enum { P_LAYER, P_ROT, P_SPRITE, P_COMPOSE, P_MASK, P_DIFF, P_LAYER_PLAIN, P_ROT_PLAIN, P_LAYER_NOFX, P_ROT_NOFX, P_COUNT };
+enum { P_LAYER, P_ROT, P_SPRITE, P_COMPOSE, P_MASK, P_DIFF, P_LAYER_PLAIN, P_ROT_PLAIN, P_LAYER_NOFX, P_ROT_NOFX, P_DEINT, P_COUNT };
 Pass passes[P_COUNT];
 const char *const ps_names[12]={"t_vram","t_cram","t_desc","t_fb","t_mask","t_l0","t_l1","t_l2","t_l3","t_l4","t_l5",nullptr};
 const char *const vs_names[4]={"t_desc4","t_desc","t_fb","t_cram"};
@@ -76,7 +77,16 @@ GX2ColorBuffer check{};
 GX2Texture check_tex{};
 #endif
 GX2Texture layer_tex[6]{}, mask_tex{}, output_tex{};
+/* 0.4.1: double-density interlace made whole (P_DEINT): the last three
+   fields (copies of the compose output) and the whole picture shown. */
+GX2ColorBuffer field_hist[3]{}, deint{};
+GX2Texture field_hist_tex[3]{}, deint_tex{};
+struct FieldInfo {bool valid;unsigned w,rows,first;};
+FieldInfo field_info[3]{};
+unsigned field_seq=0;
+bool image_deint=false;
 unsigned image_w=0, image_h=0;
+unsigned image_field=0; /* 0.4.1: 0 whole image, 1 bob field of even lines, 2 of odd lines */
 uint32_t stamp=0;
 GX2Sampler point{};
 float *rows_vb=nullptr; // 512 rows x 4 vertices x (x corner, row, y corner, 0), then 513 whole-image quads
@@ -96,6 +106,7 @@ unsigned stats_images=0, stats_described=0, stats_waits=0, stats_begins=0, stats
  * [8] compositor. */
 constexpr unsigned TS_COUNT=9;
 constexpr unsigned TS_BYTES=128; // TS_COUNT 64-bit samples (72 bytes), whole cache lines
+uint64_t deint_frames=0, deint_full=0; /* 0.4.1: interlaced pictures made whole, with both earlier fields usable */
 uint64_t pass_us[TS_COUNT]{}, pass_frames=0, clears_done=0, clears_skipped=0, plain_layers=0, nofx_layers=0, generic_layers=0, reused_layers=0;
 /* 79: the "plain" scroll/rotation shaders have these header fields as
  * constants (tools/build_vdp2_shaders.py, PLAIN_FIELDS, same order); a layer
@@ -391,7 +402,7 @@ void draw(Packet &k) {
         /* 80: double-density interlace is shown field by field ("bob"); the
            AUTOTEST checks compare the woven image with the model's */
 #ifdef MERCURYGX2_AUTOTEST
-        const unsigned bob=0;
+        const unsigned bob=mgx_vg_bob && step==2?1u:0u; /* vgbob=1 in autotest.txt (no image checks then) */
 #else
         const unsigned bob=step==2?1u:0u;
 #endif
@@ -408,7 +419,35 @@ void draw(Packet &k) {
             else GX2DrawEx(GX2_PRIMITIVE_MODE_QUADS,drawn_rows*4,0,1);
         }
         flush_target(output);
-        image_w=w;image_h=bob?drawn_rows:h;
+        image_w=w;image_h=bob?drawn_rows:h;image_field=bob?1u+first:0u;image_deint=false;
+        if(bob && passes[P_DEINT].group.pixelShader) {
+            /* 0.4.1: the whole picture from this field and the two before */
+            const Pass &dp=passes[P_DEINT];
+            const unsigned cur=field_seq%3,p1=(field_seq+2)%3,p2=(field_seq+1)%3;
+            const FieldInfo &f1=field_info[p1],&f2=field_info[p2];
+            const bool prev_ok=f1.valid && f1.w==w && f1.rows==drawn_rows && f1.first!=first;
+            const bool prev2_ok=f2.valid && f2.w==w && f2.rows==drawn_rows && f2.first==first;
+            set_target(deint,w,h);
+            use(dp);
+            const int tc=find_sampler(dp.group.pixelShader->samplerVars,dp.group.pixelShader->samplerVarCount,"t_cur");
+            const int tp=find_sampler(dp.group.pixelShader->samplerVars,dp.group.pixelShader->samplerVarCount,"t_prev");
+            const int tq=find_sampler(dp.group.pixelShader->samplerVars,dp.group.pixelShader->samplerVarCount,"t_prev2");
+            const int ui=find_uniform(dp.group.pixelShader->uniformVars,dp.group.pixelShader->uniformVarCount,"u_info");
+            if(tc>=0) {GX2SetPixelTexture(&output_tex,tc);GX2SetPixelSampler(&point,tc);}
+            if(tp>=0) {GX2SetPixelTexture(&field_hist_tex[p1],tp);GX2SetPixelSampler(&point,tp);}
+            if(tq>=0) {GX2SetPixelTexture(&field_hist_tex[p2],tq);GX2SetPixelSampler(&point,tq);}
+            if(ui>=0) {const int32_t v[4]={int32_t(first),(prev_ok?1:0)|(prev2_ok?2:0),int32_t(drawn_rows),int32_t(w)};GX2SetPixelUniformReg(ui,4,v);}
+            size_uniform(dp,float(deint.surface.width),float(deint.surface.height),float(w),0);
+            GX2DrawEx(GX2_PRIMITIVE_MODE_QUADS,4,(512+h)*4,1);
+            flush_target(deint);
+            /* keep this field for the next two pictures (the slot read by
+               neither pass of this one) */
+            GX2CopySurface(&output.surface,0,0,&field_hist[cur].surface,0,0);
+            flush_target(field_hist[cur]);
+            field_info[cur]={true,w,drawn_rows,first};++field_seq;
+            image_h=h;image_field=0;image_deint=true;
+            ++deint_frames;if(prev_ok && prev2_ok)++deint_full;
+        } else if(!bob) for(auto &f:field_info)f.valid=false;
         have_image=true;
     }
     ts_mark(k,8);
@@ -450,6 +489,25 @@ extern "C" int mgx_vg_dump_last(const char *prefix) {
         if(!f) {ok=0;continue;}
         if(std::fwrite(part.data,1,part.bytes,f)!=part.bytes)ok=0;
         if(std::fclose(f))ok=0;
+    }
+    /* 0.4.1 (round 96): the picture the console GPU composed last (the deint
+       target for a woven interlaced image), as prefix-screen.ppm, to compare
+       with the same packet drawn on a PC GPU (gl_check.py). Linear RGBA8. */
+    const GX2ColorBuffer &src=image_deint?deint:output;
+    if(src.surface.image && image_w && image_h && GX2DrawDone()) {
+        DCInvalidateRange(src.surface.image,src.surface.imageSize);
+        char path[256];std::snprintf(path,sizeof(path),"%s-screen.ppm",prefix);
+        if(FILE *f=std::fopen(path,"wb")) {
+            const unsigned w=image_w<=704?image_w:704,h=image_h<=512?image_h:512;
+            std::fprintf(f,"P6\n%u %u\n255\n",w,h);
+            static uint8_t row[704*3];
+            for(unsigned y=0;y<h;++y) {
+                const auto *s=static_cast<const uint8_t *>(src.surface.image)+size_t(y)*src.surface.pitch*4;
+                for(unsigned x=0;x<w;++x) {row[x*3]=s[x*4];row[x*3+1]=s[x*4+1];row[x*3+2]=s[x*4+2];}
+                if(std::fwrite(row,3,w,f)!=w)ok=0;
+            }
+            if(std::fclose(f))ok=0;
+        } else ok=0;
     }
     return ok;
 }
@@ -585,6 +643,9 @@ bool check_due(const Packet &k) {
     (void)k;return false; // the VG_CHECK build runs the model on the core thread
 #else
     if(k.p.described!=1 || !k.p.desc[VG_HDR(VG_COMPOSE)+H_C_VALID] || checks_done>=sizeof(check_at)/sizeof(check_at[0]))return false;
+    /* 0.4.1: not on a double-density interlaced image: the output holds the
+       field alone (bob), the check reads display lines */
+    if(k.p.desc[VG_HDR(VG_COMPOSE)+H_C_ILINC]==2)return false;
     return stats_described+1>=check_at[checks_done];
 #endif
 }
@@ -667,6 +728,10 @@ bool vdp2_gpu_init() {
     if(!target(output,output_tex,GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8,704,512,GX2_TILE_MODE_LINEAR_ALIGNED)){fail_step=__LINE__;goto fail;}
     output_tex.compMap=GX2_COMP_MAP(GX2_SQ_SEL_R,GX2_SQ_SEL_G,GX2_SQ_SEL_B,GX2_SQ_SEL_1); // display: opaque, as the CPU presenter
     GX2InitTextureRegs(&output_tex);
+    for(unsigned f=0;f<3;++f)if(!target(field_hist[f],field_hist_tex[f],GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8,704,512,GX2_TILE_MODE_LINEAR_ALIGNED)){fail_step=__LINE__;goto fail;}
+    if(!target(deint,deint_tex,GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8,704,512,GX2_TILE_MODE_LINEAR_ALIGNED)){fail_step=__LINE__;goto fail;}
+    deint_tex.compMap=output_tex.compMap;GX2InitTextureRegs(&deint_tex);
+    for(auto &f:field_info)f.valid=false;
     if(swap_set) {
         if(!load(passes[P_LAYER],vg_layer_swap_gsh,true) || !load(passes[P_ROT],vg_rot_swap_gsh,true) || !load(passes[P_SPRITE],vg_sprite_swap_gsh,true) ||
            !load(passes[P_COMPOSE],vg_compose_swap_gsh,true) || !load(passes[P_MASK],vg_mask_swap_gsh,false) ||
@@ -676,6 +741,7 @@ bool vdp2_gpu_init() {
        !load(passes[P_COMPOSE],vg_compose_gsh,true) || !load(passes[P_MASK],vg_mask_gsh,false) ||
        !load(passes[P_LAYER_PLAIN],vg_layer_plain_gsh,true) || !load(passes[P_ROT_PLAIN],vg_rot_plain_gsh,true) ||
        !load(passes[P_LAYER_NOFX],vg_layer_nofx_gsh,true) || !load(passes[P_ROT_NOFX],vg_rot_nofx_gsh,true)){fail_step=__LINE__;goto fail;}
+    if(!load(passes[P_DEINT],vg_deint_gsh,true)){fail_step=__LINE__;goto fail;}
 #ifdef MERCURYGX2_VG_CHECK
     if(!load(passes[P_DIFF],vg_diff_gsh,true)){fail_step=__LINE__;goto fail;}
     if(!target(check,check_tex,GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8,704,512,GX2_TILE_MODE_LINEAR_ALIGNED)){fail_step=__LINE__;goto fail;}
@@ -697,6 +763,7 @@ fail:
 }
 /* Owner thread, inside the frame's render (before the TV/DRC targets):
  * draws the latest image if any. Returns the texture to present or null. */
+unsigned vdp2_gpu_field() {return image_field;}
 const GX2Texture *vdp2_gpu_frame(unsigned *width,unsigned *height) {
     if(!ready || disabled)return nullptr;
     if(ready_count) {
@@ -717,7 +784,7 @@ const GX2Texture *vdp2_gpu_frame(unsigned *width,unsigned *height) {
        width x height): a smaller view of a render target is not recognised as
        the same surface by Cemu, which has no render-target writeback. */
     *width=image_w;*height=image_h;
-    return have_image?&output_tex:nullptr;
+    return have_image?(image_deint?&deint_tex:&output_tex):nullptr;
 }
 #ifdef MERCURYGX2_VG_CHECK
 /* AUTOTEST check: the GPU image against ref (the CPU renderer's image of the
@@ -752,6 +819,7 @@ void vdp2_gpu_pass_stats(uint64_t out[15]) {
     for(unsigned i=0;i<TS_COUNT;++i)out[i]=pass_us[i];
     out[0]=pass_frames;out[9]=clears_done;out[10]=clears_skipped;out[11]=plain_layers;out[12]=nofx_layers;out[13]=generic_layers;out[14]=reused_layers;
 }
+void vdp2_gpu_deint_stats(uint64_t out[2]) {out[0]=deint_frames;out[1]=deint_full;}
 Vdp2GpuStats vdp2_gpu_stats() {return {stats_begins,stats_submits,stats_images,stats_described,stats_waits,ready && !disabled,checks_done,checks_bad,mode_name};}
 void vdp2_gpu_shutdown() {
     // Callers join the GPU first (video shutdown); nothing here waits on GX2.
@@ -766,6 +834,8 @@ void vdp2_gpu_shutdown() {
     for(auto &cb:layers) {std::free(cb.surface.image);cb={};}
     std::free(mask.surface.image);mask={};
     std::free(output.surface.image);output={};
+    for(auto &f:field_hist) {std::free(f.surface.image);f={};}
+    std::free(deint.surface.image);deint={};image_deint=false;
 #ifdef MERCURYGX2_VG_CHECK
     std::free(check.surface.image);check={};
 #endif

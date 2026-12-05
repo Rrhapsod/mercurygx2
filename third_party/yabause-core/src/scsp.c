@@ -4138,7 +4138,22 @@ scsp_update_monitor(void)
       slot_t *slot = &scsp.slot[scsp.mslc];
       scsp.ca = ((slot->fcnt >> (SCSP_FREQ_LB + 12)) & 0xF) << 7;
       scsp.sgc = slot->ecurp;
+#ifndef MERCURYGX2_SCSP_EG_OLD
+      /* MercuryGX2 98: EG is the envelope attenuation (0 = loudest,
+       * 0x1F = silent) without TL or the LFO, as Mednafen's monitor data
+       * (EnvLevel >> 5). slot->env included TL and is not updated once the
+       * slot stops (ecnt = DE), so a voice whose sample had ended before its
+       * key off read "playing" forever: Daytona USA CCE's sound driver waits
+       * up to 0xFFFE polls for silence (long loading screens). */
+      if (slot->ecnt < SCSP_ENV_DE)
+         scsp.eg = (SCSP_ENV_MASK - scsp_env_table[SCSP_ENV_INDEX(slot)]) >> (SCSP_ENV_HB - 5);
+      else if (slot->ecurp == SCSP_ENV_RELEASE)
+         scsp.eg = 0x1f;
+      else /* the sample ended while keyed on: the level it last played */
+         scsp.eg = 0x1f - (slot->env >> (SCSP_ENV_HB - 5));
+#else
       scsp.eg = 0x1f - (slot->env >> (SCSP_ENV_HB - 5));
+#endif
    }
 #ifdef PSP
    WRITE_THROUGH(scsp.ca);

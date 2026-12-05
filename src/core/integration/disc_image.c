@@ -613,24 +613,39 @@ static void ahead_image(u32 fad) {
 static void ahead_image(u32 fad) { (void)fad; }
 #endif
 #ifdef MERCURYGX2_CART_AUTO
-int mgx_disc_product_id(const char *path,char out[11]) {
+static int ip_text(char *out,const unsigned char *field,int n) {
+    memcpy(out,field,(size_t)n);out[n]=0;
+    while(n>0 && (out[n-1]==' ' || !out[n-1]))out[--n]=0;
+    return n;
+}
+int mgx_disc_ip_fields(const char *path,char product[11],char peripherals[17]) {
     static unsigned char sector[SECTOR_BYTES];
     static const unsigned offsets[2]={16,24}; /* MODE1, MODE2 form 1 user data */
+    char ignored[17];
     int ok=0;
     unsigned i;
-    memset(out,0,11);
+    if(!peripherals)peripherals=ignored;
+    memset(product,0,11);memset(peripherals,0,17);
     if(!init_image(path) && stats.mounted && (tracks[0].control&0x40) && sector_image_read(tracks[0].start,sector)) {
         for(i=0;i<2 && !ok;++i) {
             const unsigned char *ip=sector+offsets[i];
-            int n=10;
             if(memcmp(ip,"SEGA SEGASATURN ",16))continue;
-            memcpy(out,ip+0x20,10);
-            while(n>0 && (out[n-1]==' ' || !out[n-1]))out[--n]=0;
-            ok=n>0;
+            ok=ip_text(product,ip+0x20,10)>0;
+            ip_text(peripherals,ip+0x50,16);
         }
     }
     close_image();memset(&stats,0,sizeof(stats));error[0]=0;
     return ok;
+}
+int mgx_disc_product_id(const char *path,char out[11]) { return mgx_disc_ip_fields(path,out,NULL); }
+/* 0.4.1: IP.BIN "compatible peripherals" (offset 0x50). Sega's disc format
+ * specification lists the codes: J standard pad, E multi controller (the
+ * 3D Control Pad, sold in Japan as the Sega Multi Controller), A analog
+ * (Mission Stick), S steering, G gun, T multitap, K keyboard, M mouse. A game
+ * that lists E reads the 3D Control Pad in analog mode (NiGHTS, Sonic Jam,
+ * Daytona USA CCE, The House of the Dead). */
+int mgx_pad_analog_auto(const char *peripherals) {
+    return peripherals && strchr(peripherals,'E')!=NULL;
 }
 /* Sources: satakore.com/cartridge.php (complete listing, 57 entries),
  * Mednafen Saturn documentation "Internal Databases: Cart" (1.32.1) and the
@@ -663,6 +678,24 @@ unsigned mgx_cart_auto_mib(const char *product,int *known) {
     if(!product)return 0;
     for(i=0;i<sizeof(carts)/sizeof(carts[0]);++i)
         if(!strcmp(product,carts[i].id)) {if(known)*known=1;return carts[i].mib;}
+    return 0;
+}
+/* 0.4.1: games that need the SH-2 cache model with the Seta core (Seta runs
+ * uncached for speed; the model routes every access through the cache
+ * emulation, so it is enabled only where a game needs it). Sources: Mednafen
+ * emulates the data cache for every game by default and notes Astal as
+ * needing it (db.c, commented "CPUCACHE_EMUMODE_DATA"); MercuryGX2 round 96:
+ * Astal (USA) hangs after the SEGA logo without it (the master waits for a
+ * flag its interrupt handler clears; uncached it never clears), with it the
+ * game starts, as on the interpreter with its cache. */
+static const char *const cache_games[]={
+    "MK-81019", /* Astal (USA) */
+    "GS-9019",  /* Astal (Japan) */
+};
+int mgx_cache_auto(const char *product) {
+    unsigned i;
+    if(!product)return 0;
+    for(i=0;i<sizeof(cache_games)/sizeof(cache_games[0]);++i)if(!strcmp(product,cache_games[i]))return 1;
     return 0;
 }
 #endif

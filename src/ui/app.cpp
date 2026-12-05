@@ -18,9 +18,10 @@ constexpr int cover_prefetch=12;   /* games read ahead on each side of the selec
 constexpr size_t cover_cache=32;   /* covers kept (base + resting sizes, ~1 MiB each) */
 
 /* Settings rows */
-enum Row {R_SCREEN, R_ASPECT, R_REGION, R_FRAMESKIP, R_FPS, R_TOUCH, R_FOLDER, R_COVERS, R_NAMES, R_UPDATE, R_LOG, R_ABOUT, R_COUNT};
+enum Row {R_SCREEN, R_ASPECT, R_REGION, R_FRAMESKIP, R_FPS, R_TOUCH, R_CONTROLS, R_FOLDER, R_COVERS, R_NAMES, R_UPDATE, R_LOG, R_ABOUT, R_COUNT};
 
-enum HitId {H_CARD=1, H_HINT, H_ROW, H_LEFT, H_RIGHT, H_FOLDER, H_PAUSE, H_OK, H_PLEFT, H_PRIGHT};
+enum HitId {H_CARD=1, H_HINT, H_ROW, H_LEFT, H_RIGHT, H_FOLDER, H_PAUSE, H_OK, H_PLEFT, H_PRIGHT, H_CROW, H_CLEFT, H_CRIGHT};
+constexpr int controls_rows=int(saturn_button_count) + 1; /* 0.4.1: Saturn buttons + restore defaults */
 
 unsigned hash(const std::string &s) {
     unsigned h=2166136261u;
@@ -193,6 +194,7 @@ Action App::update(const UiInput &in, double dt) {
     case Screen::Folder: a=folder_screen(nav);break;
     case Screen::About: if(nav & (B_A | B_B)) screen_=Screen::Settings;break;
     case Screen::Pause: a=pause_screen(nav);break;
+    case Screen::Controls: a=controls_screen(nav, in);break;
     case Screen::Dialog: if(nav & (B_A | B_B)) {screen_=dialog_return_;dirty_=true;}break;
     case Screen::Starting:
         /* shown once, then the boot; it stays until the game runs (the
@@ -313,6 +315,7 @@ std::string App::setting_value(int row) const {
     case R_NAMES: return settings_.clean_names ? t_.on : t_.off;
     case R_FPS: return settings_.show_fps ? t_.on : t_.off;
     case R_TOUCH: return settings_.touch ? t_.on : t_.off;
+    case R_CONTROLS: return settings_.pad_map == default_pad_map ? t_.c_default : t_.c_custom;
     case R_UPDATE: return update_status_.empty() ? version_ + "  ·  " + t_.upd_check : update_status_;
     case R_LOG: return settings_.log ? t_.on : t_.off;
     default: return std::string();
@@ -347,6 +350,7 @@ Action App::settings_screen(uint32_t nav) {
         else if(focus_ == R_COVERS) {Action a;a.type=ActionType::DownloadCovers;return a;}
         else if(focus_ == R_UPDATE) {Action a;a.type=ActionType::Update;return a;}
         else if(focus_ == R_ABOUT) screen_=Screen::About;
+        else if(focus_ == R_CONTROLS) open_controls(Screen::Settings);
         else change_setting(focus_, 1);
     }
     if(nav & (B_B | B_MINUS)) screen_=Screen::Browser;
@@ -410,21 +414,63 @@ Action App::folder_screen(uint32_t nav) {
 }
 
 Action App::pause_screen(uint32_t nav) {
-    /* rows: resume, game screen, picture shape (0.3.1), frameskip, quit */
-    static const int rows[5]={-1, R_SCREEN, R_ASPECT, R_FRAMESKIP, -1};
-    if(nav & B_UP) pause_focus_=(pause_focus_ + 4) % 5;
-    if(nav & B_DOWN) pause_focus_=(pause_focus_ + 1) % 5;
+    /* rows: resume, game screen, picture shape (0.3.1), frameskip,
+       controller (0.4.1), quit */
+    static const int rows[6]={-1, R_SCREEN, R_ASPECT, R_FRAMESKIP, -1, -1};
+    if(nav & B_UP) pause_focus_=(pause_focus_ + 5) % 6;
+    if(nav & B_DOWN) pause_focus_=(pause_focus_ + 1) % 6;
     Action a;
     const int row=rows[pause_focus_];
     const ActionType changed=row == R_FRAMESKIP ? ActionType::FrameskipChanged : ActionType::ScreenChanged;
     if((nav & (B_LEFT | B_RIGHT)) && row >= 0) {change_setting(row, (nav & B_RIGHT) ? 1 : -1);a.type=changed;}
     if(nav & B_A) {
         if(pause_focus_ == 0) a.type=ActionType::Resume;
+        else if(pause_focus_ == 4) {open_controls(Screen::Pause);return a;}
         else if(row >= 0) {change_setting(row, 1);a.type=changed;}
         else {a.type=ActionType::QuitGame;screen_=Screen::Browser;}
     }
     if(nav & (B_B | B_MINUS)) a.type=ActionType::Resume; /* - opens and closes the pause */
     return a;
+}
+
+void App::open_controls(Screen from) {
+    controls_return_=from;controls_focus_=0;capturing_=false;
+    screen_=Screen::Controls;dirty_=true;
+}
+
+/* 0.4.1: Saturn button rows: A waits for the Wii U button to give it (any
+ * of A B X Y L R ZL ZR +; - cancels), left/right step through them and
+ * "none". A Wii U button already used by another Saturn button is swapped. */
+Action App::controls_screen(uint32_t nav, const UiInput &in) {
+    if(capturing_) {
+        static const struct {uint32_t ui;unsigned src;} keys[]={
+            {B_A, P_A}, {B_B, P_B}, {B_X, P_X}, {B_Y, P_Y}, {B_L, P_L}, {B_R, P_R}, {B_ZL, P_ZL}, {B_ZR, P_ZR}, {B_PLUS, P_PLUS}};
+        if(in.pressed & B_MINUS) {capturing_=false;dirty_=true;return Action{};}
+        for(const auto &k : keys)
+            if(in.pressed & k.ui) {
+                pad_map_assign(settings_.pad_map, unsigned(controls_focus_), k.src);
+                capturing_=false;dirty_=true;save_settings();
+                break;
+            }
+        return Action{};
+    }
+    if(nav & B_UP) controls_focus_=(controls_focus_ + controls_rows - 1) % controls_rows;
+    if(nav & B_DOWN) controls_focus_=(controls_focus_ + 1) % controls_rows;
+    const bool button_row=controls_focus_ < int(saturn_button_count);
+    if(button_row && (nav & (B_LEFT | B_RIGHT))) {
+        const unsigned cur=settings_.pad_map[size_t(controls_focus_)];
+        const unsigned next=(cur + pad_menu_sources + ((nav & B_RIGHT) ? 1u : pad_menu_sources - 1u)) % pad_menu_sources;
+        pad_map_assign(settings_.pad_map, unsigned(controls_focus_), next);
+        save_settings();
+    }
+    if(nav & B_A) {
+        if(button_row) capturing_=true;
+        else {settings_.pad_map=default_pad_map;save_settings();}
+        dirty_=true;
+    }
+    if(nav & B_Y) {settings_.pad_map=default_pad_map;save_settings();dirty_=true;}
+    if(nav & (B_B | B_MINUS)) {screen_=controls_return_;dirty_=true;}
+    return Action{};
 }
 
 Action App::handle_tap(int id, int arg) {
@@ -450,6 +496,12 @@ Action App::handle_tap(int id, int arg) {
     case H_PLEFT: pause_focus_=arg;return pause_screen(B_LEFT);
     case H_PRIGHT: pause_focus_=arg;return pause_screen(B_RIGHT);
     case H_OK: screen_=dialog_return_;return Action{};
+    case H_CROW:
+        if(controls_focus_ == arg) return controls_screen(B_A, UiInput{});
+        controls_focus_=arg;capturing_=false;
+        return Action{};
+    case H_CLEFT: controls_focus_=arg;return controls_screen(B_LEFT, UiInput{});
+    case H_CRIGHT: controls_focus_=arg;return controls_screen(B_RIGHT, UiInput{});
     default: return Action{};
     }
 }
@@ -804,26 +856,26 @@ void App::draw_arrow(Canvas &c, int cx, int cy, int size, bool right, Color colo
 
 void App::draw_settings(Canvas &c) {
     draw_header(c, t_.settings);
-    const char *labels[R_COUNT]={t_.s_screen, t_.s_aspect, t_.s_region, t_.s_frameskip, t_.s_fps, t_.s_touch, t_.s_folder, t_.s_covers, t_.s_names, t_.s_update, t_.s_log, t_.s_about};
-    const char *descs[R_COUNT]={t_.s_screen_d, t_.s_aspect_d, t_.s_region_d, t_.s_frameskip_d, t_.s_fps_d, t_.s_touch_d, t_.s_folder_d, t_.s_covers_d, t_.s_names_d, t_.s_update_d, t_.s_log_d, t_.s_about_d};
+    const char *labels[R_COUNT]={t_.s_screen, t_.s_aspect, t_.s_region, t_.s_frameskip, t_.s_fps, t_.s_touch, t_.s_controls, t_.s_folder, t_.s_covers, t_.s_names, t_.s_update, t_.s_log, t_.s_about};
+    const char *descs[R_COUNT]={t_.s_screen_d, t_.s_aspect_d, t_.s_region_d, t_.s_frameskip_d, t_.s_fps_d, t_.s_touch_d, t_.s_controls_d, t_.s_folder_d, t_.s_covers_d, t_.s_names_d, t_.s_update_d, t_.s_log_d, t_.s_about_d};
     const Rect p{140, 90, 1000, 570};
     panel(c, p);
-    constexpr int step=39, row_hgt=36; /* 0.3.1: 12 rows */
+    constexpr int step=36, row_hgt=34; /* 0.4.1: 13 rows */
     for(int k=0;k < R_COUNT;++k) {
-        const Rect r{p.x + 18, p.y + 14 + k * step, p.w - 36, row_hgt};
+        const Rect r{p.x + 18, p.y + 10 + k * step, p.w - 36, row_hgt};
         const bool f=k == focus_;
         if(f) focus_box(c, r);
-        font_.draw(c, r.x + 24, r.y + 7, labels[k], 25, f ? c_text : c_dim, f);
+        font_.draw(c, r.x + 24, r.y + 5, labels[k], 25, f ? c_text : c_dim, f);
         hits_.push_back(Hit{r, H_ROW, k});
         const std::string v=setting_value(k);
-        if(k == R_FOLDER || k == R_COVERS || k == R_UPDATE || k == R_ABOUT) {
+        if(k == R_FOLDER || k == R_COVERS || k == R_UPDATE || k == R_ABOUT || k == R_CONTROLS) {
             const std::string vv=font_.fit(v, 23, 520);
-            font_.draw(c, r.x + r.w - 56 - font_.measure(vv, 23), r.y + 9, vv, 23, f ? c_text : c_dim);
+            font_.draw(c, r.x + r.w - 56 - font_.measure(vv, 23), r.y + 7, vv, 23, f ? c_text : c_dim);
             draw_arrow(c, r.x + r.w - 28, r.y + r.h / 2, 10, true, f ? c_white : c_faint);
         } else {
             const int vw=font_.measure(v, 25, f);
             const int right=r.x + r.w - 30;
-            font_.draw(c, right - 40 - vw, r.y + 8, v, 25, f ? c_text : c_dim, f);
+            font_.draw(c, right - 40 - vw, r.y + 6, v, 25, f ? c_text : c_dim, f);
             if(f) {
                 draw_arrow(c, right - 70 - vw, r.y + r.h / 2, 10, false, c_white);
                 draw_arrow(c, right - 12, r.y + r.h / 2, 10, true, c_white);
@@ -898,18 +950,19 @@ void App::draw_pause(Canvas &c) {
     const Rect p{290, 110, 700, 530};
     panel(c, p);
     font_.draw(c, p.x + 36, p.y + 28, font_.fit(pause_game_, 30, p.w - 72), 30, c_text, true);
-    const std::string rows[]={t_.resume, std::string(t_.s_screen), std::string(t_.s_aspect), std::string(t_.s_frameskip), t_.quit_game};
-    static const int setting[5]={-1, R_SCREEN, R_ASPECT, R_FRAMESKIP, -1};
-    for(int k=0;k < 5;++k) {
-        const Rect r{p.x + 18, p.y + 86 + k * 70, p.w - 36, 60};
+    const std::string rows[]={t_.resume, std::string(t_.s_screen), std::string(t_.s_aspect), std::string(t_.s_frameskip), t_.s_controls, t_.quit_game};
+    static const int setting[6]={-1, R_SCREEN, R_ASPECT, R_FRAMESKIP, -1, -1};
+    for(int k=0;k < 6;++k) {
+        const Rect r{p.x + 18, p.y + 84 + k * 62, p.w - 36, 56};
         const bool f=k == pause_focus_;
         if(f) focus_box(c, r);
-        font_.draw(c, r.x + 26, r.y + 14, rows[k], 28, f ? c_text : c_dim, f);
+        font_.draw(c, r.x + 26, r.y + 12, rows[k], 28, f ? c_text : c_dim, f);
         hits_.push_back(Hit{r, H_PAUSE, k});
+        if(k == 4) draw_arrow(c, r.x + r.w - 28, r.y + r.h / 2, 10, true, f ? c_white : c_faint);
         if(setting[k] >= 0) {
             const std::string v=setting_value(setting[k]);
             const int vw=font_.measure(v, 26, f), right=r.x + r.w - 30;
-            font_.draw(c, right - 40 - vw, r.y + 15, v, 26, f ? c_text : c_dim, f);
+            font_.draw(c, right - 40 - vw, r.y + 13, v, 26, f ? c_text : c_dim, f);
             if(f) {
                 draw_arrow(c, right - 70 - vw, r.y + r.h / 2, 10, false, c_white);
                 draw_arrow(c, right - 12, r.y + r.h / 2, 10, true, c_white);
@@ -920,6 +973,48 @@ void App::draw_pause(Canvas &c) {
     }
     font_.draw(c, p.x + 36, p.y + p.h - 52, font_.fit(t_.pause_hint, 21, p.w - 72), 21, c_dim);
     draw_hints(c, {{"A", t_.open}, {"B", t_.resume}});
+}
+
+void App::draw_controls(Canvas &c) {
+    draw_header(c, t_.s_controls);
+    const Rect p{240, 90, 800, 570};
+    panel(c, p);
+    constexpr int step=41, row_hgt=38;
+    for(int k=0;k < controls_rows;++k) {
+        const Rect r{p.x + 18, p.y + 14 + k * step + (k == controls_rows - 1 ? 8 : 0), p.w - 36, row_hgt};
+        const bool f=k == controls_focus_;
+        if(f) focus_box(c, r);
+        hits_.push_back(Hit{r, H_CROW, k});
+        if(k == controls_rows - 1) {
+            font_.draw(c, r.x + 24, r.y + 7, t_.c_defaults, 25, f ? c_text : c_dim, f);
+            continue;
+        }
+        const std::string name=std::string("Saturn ") + saturn_buttons[k].name;
+        font_.draw(c, r.x + 24, r.y + 7, name, 25, f ? c_text : c_dim, f);
+        const unsigned src=settings_.pad_map[size_t(k)];
+        const bool waiting=f && capturing_;
+        const std::string v=waiting ? std::string("…") : src == P_NONE ? std::string(t_.c_none) : std::string("Wii U ") + pad_source_name(src);
+        const int vw=font_.measure(v, 25, f), right=r.x + r.w - 30;
+        font_.draw(c, right - 40 - vw, r.y + 7, v, 25, waiting ? c_white : f ? c_text : c_dim, f);
+        if(f && !waiting) {
+            draw_arrow(c, right - 70 - vw, r.y + r.h / 2, 10, false, c_white);
+            draw_arrow(c, right - 12, r.y + r.h / 2, 10, true, c_white);
+            hits_.push_back(Hit{Rect{right - 100 - vw, r.y, 60, r.h}, H_CLEFT, k});
+            hits_.push_back(Hit{Rect{right - 40, r.y, 50, r.h}, H_CRIGHT, k});
+        }
+    }
+    std::string desc=t_.s_controls_d;
+    if(capturing_ && controls_focus_ < int(saturn_button_count)) {
+        char buf[200];
+        std::snprintf(buf, sizeof(buf), t_.c_press, saturn_buttons[controls_focus_].name);
+        desc=buf;
+    }
+    const auto lines=font_.wrap(desc, 22, p.w - 80, 2);
+    int y=p.y + p.h - 70;
+    for(int x=p.x + 30;x < p.x + p.w - 30;x+=8) c.fill(Rect{x, y - 12, 4, 2}, c_line);
+    for(const auto &l : lines) {font_.draw(c, p.x + 40, y, l, 22, capturing_ ? c_text : c_dim);y+=29;}
+    if(capturing_) draw_hints(c, {{"-", t_.back}});
+    else draw_hints(c, {{"A", t_.c_choose}, {"<>", t_.change}, {"Y", t_.c_defaults}, {"B", t_.back}});
 }
 
 void App::draw_dialog(Canvas &c) {
@@ -958,6 +1053,7 @@ void App::render(Canvas &c) {
     case Screen::Folder: draw_folder(c);break;
     case Screen::About: draw_about(c);break;
     case Screen::Pause: draw_pause(c);break;
+    case Screen::Controls: draw_controls(c);break;
     case Screen::Dialog: draw_dialog(c);break;
     case Screen::Starting: {
         draw_header(c, std::string());

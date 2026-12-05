@@ -565,6 +565,16 @@ void TitanPutBackFirst(s32 y, u32 color, int width)
 {
    tt_context.backscreen[(y * width)].pixel = color;
 }
+/* 0.4.1: a line drawn with TitanPutBackFirst made whole (one color per line). */
+void TitanExpandBackLine(s32 y, int width)
+{
+   struct PixelData* buffer = &tt_context.backscreen[(y * width)];
+   const u32 color = buffer[0].pixel;
+   int i;
+
+   for (i = 1; i < width; i++)
+      buffer[i].pixel = color;
+}
 void TitanPutBackHLineW(s32 y, u32 color, int width)
 {
    struct PixelData* buffer = &tt_context.backscreen[(y * width)];

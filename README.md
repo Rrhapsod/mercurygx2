@@ -8,7 +8,7 @@ background layers are drawn by the Wii U GPU, and the emulator spreads its
 work over all three CPU cores: the SH-2 CPUs on one, sound (SCSP + 68000) on
 another, video preparation on the third.
 
-> **Status: early, experimental (v0.4.0).** Many games run at full speed on a
+> **Status: early, experimental (v0.5.0).** Many games run at full speed on a
 > real Wii U, others are still slow or show glitches. See
 > [Game status](#game-status) and [Known issues](#known-issues).
 
@@ -69,6 +69,7 @@ works in the menus.
 - **Picture shape**: 4:3 (the Saturn's) or 16:9 (the picture stretched over
   the whole screen). Also in the pause screen.
 - **Frameskip**: Off, up to 1 frame, up to 2 frames.
+- **Controller**: the Wii U button for each Saturn button (see Controls).
 - **FPS counter** (off by default): frames per second in the top-left corner
   of the game picture.
 - **Touch screen** (on by default): Off ignores the GamePad touch screen
@@ -86,9 +87,9 @@ works in the menus.
 
 **In a game**, press **−** or touch the GamePad screen to pause (**L3 + R3**
 also works; the touch can be turned off in Settings). From the pause screen you can resume (**B** or **−**), change the
-screen or frameskip, or go back to the list.
+screen, frameskip or controller layout, or go back to the list.
 
-**Controls** (GamePad or Pro Controller 1):
+**Controls** (GamePad or Pro Controller 1), by default:
 
 | Saturn | Wii U |
 | --- | --- |
@@ -97,6 +98,16 @@ screen or frameskip, or go back to the list.
 | X / Y / Z | X / Y / ZL |
 | L / R | L / R |
 | Start | + |
+
+In **Settings → Controller** (or Controller in the pause screen), select a
+Saturn button, press **A**, then press the Wii U button you want for it;
+**Y** restores the defaults. Giving a button that another Saturn button had
+swaps the two. The layout is saved.
+
+The **left stick** works as the D-pad, except in games made for the Saturn
+3D Control Pad (NiGHTS into Dreams, Sonic Jam, Daytona USA CCE, The House
+of the Dead, ...): there it is the 3D Control Pad's analog stick, and L and
+R are its analog triggers. The disc says which controllers it supports.
 
 RAM cartridges (1 MiB / 4 MiB) are selected automatically for the games that
 need them.
@@ -113,7 +124,7 @@ Tested on a real Wii U (no frameskip):
 | Magical Night Dreams: Cotton Boomerang | Good; some high-resolution screens slower |
 | Dezaemon 2 | Full speed |
 | Layer Section | Full speed |
-| Marvel Super Heroes vs. Street Fighter (4 MiB cart) | Playable; fights around 40-45 fps |
+| Marvel Super Heroes vs. Street Fighter (4 MiB cart) | Good; fights around 55 fps |
 | Radiant Silvergun | Good; some intro scenes slower |
 | Sonic Jam | Good |
 | Guardian Heroes | Full speed |
@@ -126,19 +137,23 @@ Tested on a real Wii U (no frameskip):
 | NiGHTS into Dreams... | Playable; around 47 fps |
 | Daytona USA: Championship Circuit Edition | Good; races around 57 fps |
 | Die Hard Arcade | Playable; around 50 fps |
-| Fighters Megamix | Playable; fights around 45-55 fps |
+| Fighters Megamix | Good; almost full speed |
+| The House of the Dead | Full speed |
+| Astal | Runs |
+| Mortal Kombat Trilogy | Good |
+| Gex | Good |
 
 Other games are untested. Reports are welcome: turn on the diagnostic log,
 play until the problem shows, and attach `logs/diagnostic.log`.
 
-Not done yet: save states, managing saves from the menu, input remapping,
-a second player.
+Not done yet: save states, managing saves from the menu, a second player.
 
 ## Known issues
 
-- **Marvel Super Heroes vs. Street Fighter:** fights run at about 40-45 fps
-  (the emulated main SH-2 and the SCU DSP fill one Wii U core); a missing
-  sprite piece can show for a moment when the partner attacks.
+- **Marvel Super Heroes vs. Street Fighter:** fights run at about 55 fps
+  (the emulated main SH-2 and the SCU DSP fill one Wii U core); a few
+  sprite pieces on Zangief's chest can show wrong for a moment.
+- **Fighters Megamix:** the intro video is broken in its lower part.
 - **3D games (Sega Rally, Panzer Dragoon, NiGHTS):** the emulated SH-2 CPUs
   or the VDP1 drawing are the limit; below full speed the game itself runs
   slower (no frame skipping by default).

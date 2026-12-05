@@ -28,7 +28,13 @@
 #include "cdbase.h"
 #include "cs0.h"
 #include "scsp.h"
+#include "scu.h"
 #include <stdio.h>
+/* 0.4.1: the SH-2 cache model with the Seta core for the next boot (games
+   that need it: disc_image.c mgx_cache_auto) */
+static int sh2_cache_force;
+/* 0.4.1: port 1 holds a 3D Control Pad in analog mode (next boot) */
+static int pad_analog;
 #include <string.h>
 #ifdef MERCURYGX2_FRAME_SKIP
 extern int mercury_video_skip,mercury_video_skip_image,mercury_video_image_drawn; /* vidsoft.c */
@@ -224,10 +230,14 @@ int mercury_saturn_start_disc(const uint8_t *bios, size_t size, unsigned region,
      * mode): contents, purges and access timing of the interpreter's model. */
     init.sh2_cache_enabled = 1;
 #else
-    init.sh2_cache_enabled = !mgx_seta_selected();
+    init.sh2_cache_enabled = !mgx_seta_selected() || sh2_cache_force;
 #endif
 #else
     init.sh2_cache_enabled = 1;
+#endif
+#ifdef MGX_TEST_CACHE_ENV
+    /* replay tests only: MGX_TEST_CACHE=0/1 overrides the SH-2 cache model */
+    if (getenv("MGX_TEST_CACHE")) init.sh2_cache_enabled = atoi(getenv("MGX_TEST_CACHE")) != 0;
 #endif
     init.use_sh2_dma_timing = init.use_scu_dma_timing = 1;
 #ifdef MERCURYGX2_PROBE_PC_TRACE
@@ -272,6 +282,16 @@ int mercury_saturn_start_disc(const uint8_t *bios, size_t size, unsigned region,
     PORTDATA1.data[1] = PERPAD;
     PORTDATA1.data[2] = PORTDATA1.data[3] = 0xff;
     PORTDATA1.size = 4;
+    if (pad_analog) {
+        /* 0.4.1: 3D Control Pad, analog mode (ID 0x16): the same two button
+           bytes, then thumb X, thumb Y (0 = left/up), right and left
+           trigger, as Mednafen's IODevice_3DPad sends them. Centred and
+           released until the first frame sets the axes. */
+        PORTDATA1.data[1] = PER3DPAD;
+        PORTDATA1.data[4] = PORTDATA1.data[5] = 0x80;
+        PORTDATA1.data[6] = PORTDATA1.data[7] = 0;
+        PORTDATA1.size = 8;
+    }
     return 0;
 }
 
@@ -284,7 +304,7 @@ u8 FASTCALL __real_SmpcReadByte(SH2_struct *sh, u32 addr);
 u8 FASTCALL __wrap_SmpcReadByte(SH2_struct *sh, u32 addr) {
     const u8 value = __real_SmpcReadByte(sh, addr);
     const u32 reg = addr & 0x7f;
-    if(reg == 0x25 && SmpcRegs->OREG[0] == 0xf1 && SmpcRegs->OREG[1] == PERPAD) {
+    if(reg == 0x25 && SmpcRegs->OREG[0] == 0xf1 && (SmpcRegs->OREG[1] == PERPAD || SmpcRegs->OREG[1] == PER3DPAD)) {
         ++input_stats.packet_reads;
         if(!(value & 8)) ++input_stats.start_reads;
     } else if(reg == 0x75) ++input_stats.direct_reads;
@@ -321,8 +341,18 @@ void mercury_saturn_set_vdp1_parallel(int enabled) {
 #endif
 #ifdef MERCURYGX2_SH2_BOOST
 extern unsigned mercury_sh2_master_pct;
+void mercury_saturn_set_sh2_cache(int enabled) { sh2_cache_force = enabled != 0; }
 void mercury_saturn_set_sh2_boost(unsigned pct) { mercury_sh2_master_pct = pct < 100 ? 100 : pct > 200 ? 200 : pct; }
 #endif
+void mercury_saturn_set_pad_analog(int enabled) { pad_analog = enabled != 0; }
+int mercury_saturn_pad_analog(void) { return active && PORTDATA1.data[1] == PER3DPAD; }
+void mercury_saturn_set_axes(uint32_t axes) {
+    if (!active || PORTDATA1.data[1] != PER3DPAD) return;
+    PORTDATA1.data[4] = (u8)(axes >> 24);
+    PORTDATA1.data[5] = (u8)(axes >> 16);
+    PORTDATA1.data[6] = (u8)(axes >> 8);
+    PORTDATA1.data[7] = (u8)axes;
+}
 #ifdef MERCURYGX2_SLICE_DIVISOR
 extern int mercury_slices_per_line;
 void mercury_saturn_set_slices(int per_line) { mercury_slices_per_line = per_line < 2 ? 2 : per_line > 40 ? 40 : per_line; } /* tests only (match_native.c); 76: up to 40 */
@@ -472,6 +502,35 @@ int mercury_saturn_dump_vdp1(const char *path)
     }
     for (k = 0; k < 0x80000; ++k) fputc(T1ReadByte(Vdp1Ram, k), f);
     for (k = 0; k < 0x40000; ++k) fputc(T1ReadByte(vdp1frontframebuffer, k), f);
+    return fclose(f) == 0;
+}
+/* 0.4.1: work RAM and SCU state at a pause (diagnosis of Marvel's missing
+ * sprite tiles: its tile upload queue lives in work RAM, the SCU DMA and DSP
+ * move the tiles): "WRAMPAUS", sizes of the two structures (big-endian
+ * words), the SCU registers and the DSP registers as the core holds them,
+ * then high and low work RAM (1 MiB each, Saturn byte order). */
+int mercury_saturn_dump_wram(const char *path)
+{
+    FILE *f;
+    scudspregs_struct dsp;
+    u32 k;
+    if (!active || !HighWram || !LowWram || !ScuRegs) return 0;
+    f = fopen(path, "wb");
+    if (!f) return 0;
+    ScuDspGetRegisters(&dsp);
+    fwrite("WRAMPAUS", 1, 8, f);
+    {
+        const u32 sz[2] = {(u32)sizeof(Scu), (u32)sizeof(dsp)};
+        for (k = 0; k < 2; ++k) { const u8 b[4] = {(u8)(sz[k] >> 24), (u8)(sz[k] >> 16), (u8)(sz[k] >> 8), (u8)sz[k]}; fwrite(b, 1, 4, f); }
+    }
+    fwrite(ScuRegs, 1, sizeof(Scu), f);
+    fwrite(&dsp, 1, sizeof(dsp), f);
+#ifdef WORDS_BIGENDIAN
+    fwrite(HighWram, 1, 0x100000, f); fwrite(LowWram, 1, 0x100000, f); /* T2 order is the byte order here */
+#else
+    for (k = 0; k < 0x100000; ++k) fputc(T2ReadByte(HighWram, k), f);
+    for (k = 0; k < 0x100000; ++k) fputc(T2ReadByte(LowWram, k), f);
+#endif
     return fclose(f) == 0;
 }
 #endif

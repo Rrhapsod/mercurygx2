@@ -318,6 +318,43 @@ void mgx_vg_packet_submit(MgxVgPacket *pk, const void *cpu_image)
       if (diff) ++differing; else ++exact;
    }
 #ifndef VG_MODEL_EMBED
+   {  /* 97: MGX_VG_HASH=1: one line per model image (Saturn frame, FNV-1a of
+         the drawn rows) on stderr; MGX_VG_PPM=from:to:step also writes them
+         as <MGX_VG_PPM_PREFIX or vgimg>-<frame>.ppm. For runs where no CPU image exists (VDP2_GPU
+         replays: the model image is the picture). */
+      static int on = -1;
+      static unsigned r0, r1, rs;
+      if (on < 0) {
+         const char *r = getenv("MGX_VG_PPM");
+         on = getenv("MGX_VG_HASH") != NULL;
+         if (!(r && sscanf(r, "%u:%u:%u", &r0, &r1, &rs) == 3 && rs)) rs = 0;
+      }
+      if (on) {
+         const unsigned long long sf = (unsigned long long)mercury_saturn_frames();
+         uint32_t h = 2166136261u;
+         for (y = HDI(H_C_ILLINE); y < height; y += inc)
+            for (x = 0; x < width; ++x) { h ^= out[y * width + x]; h *= 16777619u; }
+         VG_LOG("VGHASH frame=%llu w=%d h=%d hash=%08x\n", sf, width, height, (unsigned)h);
+         if (rs && sf >= r0 && sf <= r1 && (sf - r0) % rs == 0) {
+            char path[512];
+            FILE *f;
+            const char *prefix = getenv("MGX_VG_PPM_PREFIX");
+            snprintf(path, sizeof(path), "%s-%llu.ppm", prefix ? prefix : "vgimg", sf);
+            if ((f = fopen(path, "wb")) != NULL) {
+               fprintf(f, "P6\n%d %d\n255\n", width, height);
+               for (y = 0; y < height; ++y)
+                  for (x = 0; x < width; ++x) {
+                     const uint32_t v = out[y * width + x]; /* R in the low byte (host_le) */
+                     const unsigned char px[3] = {(unsigned char)v, (unsigned char)(v >> 8), (unsigned char)(v >> 16)};
+                     fwrite(px, 1, 3, f);
+                  }
+               fclose(f);
+            }
+         }
+      }
+   }
+#endif
+#ifndef VG_MODEL_EMBED
    if (dump_packet) {
       char path[128];
       FILE *f;

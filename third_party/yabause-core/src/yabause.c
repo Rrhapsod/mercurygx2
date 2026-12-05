@@ -111,6 +111,10 @@ int mercury_slices_per_line = 10;
 #else
 #define MGX_SLICES 10
 #endif
+#ifdef MERCURYGX2_VDP1_LATE_READ
+extern int mgx_vdp1_late_pending;
+void MercuryVdp1LateTick(u32 cycles);
+#endif
 const char *bupfilename = NULL;
 u64 tickfreq;
 char ssf_track_name[256] = { 0 };
@@ -773,6 +777,9 @@ int YabauseEmulate(void) {
          PROFILE_STOP("SCSP");
 #endif
 
+#ifdef MERCURYGX2_VDP1_LATE_READ
+         if (mgx_vdp1_late_pending) MercuryVdp1LateTick(sh2cycles); /* a VDP1 draw start waiting (vdp1.c) */
+#endif
          yabsys.DecilineCount++;
          ++mgx_watch_slices; /* watchdog: the emulation still advances inside a frame */
          if(yabsys.DecilineCount == MGX_SLICES - 1)
@@ -824,6 +831,9 @@ int YabauseEmulate(void) {
             PROFILE_STOP("SSH2");
          }
 
+#ifdef MERCURYGX2_VDP1_LATE_READ
+         if (mgx_vdp1_late_pending) MercuryVdp1LateTick(sh2cycles);
+#endif
 #ifdef USE_SCSP2
          PROFILE_START("SCSP");
          ScspExec(10);

@@ -2058,12 +2058,20 @@ static int rchd_decompress_cdfl(rchd_t *chd, const uint8_t *src,
    /* The samples are stored most significant byte first where a disc
     * image holds them least significant byte first. The stream decodes
     * perfectly without this, which is why it has to be measured against
-    * real output rather than reasoned about. */
-   for (i = 0; i < sector_bytes; i += 2)
+    * real output rather than reasoned about.
+    * MercuryGX2 patch (see PROVENANCE.md): the decoder writes host-order
+    * int16 samples, which are already most significant byte first on a
+    * big-endian host (Wii U); swapping there too turned every cdfl (CD
+    * audio) hunk into noise. Swap on little-endian hosts only. */
    {
-      uint8_t t          = sectors[i];
-      sectors[i]         = sectors[i + 1];
-      sectors[i + 1]     = t;
+      const uint16_t probe = 1;
+      if (*(const uint8_t*)&probe == 1)
+         for (i = 0; i < sector_bytes; i += 2)
+         {
+            uint8_t t          = sectors[i];
+            sectors[i]         = sectors[i + 1];
+            sectors[i + 1]     = t;
+         }
    }
 
    /* Whatever the FLAC data did not consume is the subchannel. */
@@ -2715,17 +2723,20 @@ static int rchd_build_tracks(rchd_t *chd)
       t->pregap  = rchd_meta_uint(m->data, m->length, "PREGAP:");
       t->postgap = rchd_meta_uint(m->data, m->length, "POSTGAP:");
 
-      /* PGTYPE says whether those pregap frames are in the file. A type
-       * beginning with V is virtual: the disc has the pregap, the image
-       * does not store it. Absent, treat it as stored, which is what a
-       * track carrying a pregap without saying otherwise means. */
+      /* PGTYPE says whether those pregap frames are in the file.
+       * MercuryGX2 patch (see PROVENANCE.md): as MAME's chdman writes it,
+       * a type beginning with V means the pregap data IS in the file
+       * (FRAMES counts it; a CUE track with INDEX 00 in its file becomes
+       * PGTYPE:VAUDIO); any other type, or none, means the image does not
+       * store it. The upstream reading was the reverse, which moved every
+       * track after such a pregap by its length. */
       {
          char pg[32];
 
          if (rchd_meta_field(m->data, m->length, "PGTYPE:", pg, sizeof(pg)))
-            t->pregap_stored = (pg[0] != 'V');
+            t->pregap_stored = (pg[0] == 'V');
          else
-            t->pregap_stored = 1;
+            t->pregap_stored = 0;
       }
 
       if (!t->frames)

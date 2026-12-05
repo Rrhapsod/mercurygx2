@@ -1778,7 +1778,13 @@ static int mercury_vg_bl_lines, mercury_vg_bl_width, mercury_vg_bl_pending;
 /* 78: drawn for the GPU compositor, which reads the first pixel of each back
    screen line (C_BACK): the rest of the line only matters to the CPU renderer */
 static int mercury_vg_bl_first;
+/* 0.4.1: the owner draws the deferred back screen the same way (when no job
+   took it: Fighters Megamix spent ~6% of the emulation core filling whole
+   704-pixel lines); a CPU-rendered image (no packet) makes the lines whole
+   first. The back screen has one color per line, so it is the same image. */
+static int mercury_vg_bl_partial;
 void TitanPutBackFirst(s32 y, u32 color, int width);
+void TitanExpandBackLine(s32 y, int width);
 #define MGX_BL_PUT(y,c) (mercury_vg_bl_first ? TitanPutBackFirst((y),(c),mercury_vg_bl_width) : TitanPutBackHLineW((y),(c),mercury_vg_bl_width))
 #else
 #define MGX_BL_PUT(y,c) TitanPutBackHLineW((y),(c),mercury_vg_bl_width)
@@ -3047,6 +3053,19 @@ int currentPixelIsVisible;
 int characterWidth;
 int characterHeight;
 #endif
+#ifdef MERCURYGX2_VDP1_BUDGET
+/* 98: Vdp1DrawCommands counts a draw's statistics in one lane only (the one
+ * with row 0: lane 0, or the only lane). */
+int MercuryVdp1LaneIsFirst(Vdp1 *regs)
+{
+#ifdef MERCURYGX2_VDP1_LANES
+   return MGX_LANE_OF(regs)->row0 == 0;
+#else
+   (void)regs;
+   return 1;
+#endif
+}
+#endif
 #ifdef MERCURYGX2_VDP1_LANES
 static MercuryVdp1Lane mercury_vdp1_lane[3]; /* [2]: VDP1_LANES_VERIFY reference */
 #ifdef MERCURYGX2_VDP1_LANES_VERIFY
@@ -3816,6 +3835,86 @@ int is_pre_clipped(s16 tl_x, s16 tl_y, s16 bl_x, s16 bl_y, s16 tr_x, s16 tr_y, s
 
    return 0;
 }
+
+#if defined(MERCURYGX2_VDP1_BUDGET) || defined(MERCURYGX2_VDP1_LATE_READ)
+/* 98: work of one draw command, in pixel steps, from the command table and
+ * the registers only (so every lane gets the same number, see
+ * Vdp1DrawCommands). An upper bound: a quad is dmax + 1 lines, each line
+ * as long as the mean of its first and last lines (the length of a linearly
+ * moving line is convex), clipping inside the lines not counted. */
+static u32 MercuryVdp1LineCost(int x0, int y0, int x1, int y1)
+{
+   const int dx = abs(x1 - x0), dy = abs(y1 - y0);
+   if (dx > 999 || dy > 999) return 1; /* iterateOverLine refuses it */
+   return 2u * (u32)((dx > dy ? dx : dy) + 1); /* length walk + draw walk */
+}
+static int MercuryVdp1Sx13(int v) { return (int)((unsigned)v << 19) >> 19; }
+static int MercuryVdp1Span(int x0, int y0, int x1, int y1)
+{
+   const int dx = abs(MercuryVdp1Sx13(x1 - x0)), dy = abs(MercuryVdp1Sx13(y1 - y0));
+   return dx > dy ? dx : dy;
+}
+static u32 MercuryVdp1QuadCost(int ax, int ay, int bx, int by, int cx, int cy, int dx, int dy, Vdp1 *regs)
+{
+   int dmax = MercuryVdp1Span(ax, ay, dx, dy);
+   const int b = MercuryVdp1Span(bx, by, cx, cy);
+   if (b > dmax) dmax = b;
+   dmax &= 0xFFF;
+   /* is_pre_clipped's corner order: tl, bl, tr, br = A, D, B, C */
+   if (is_pre_clipped((s16)ax, (s16)ay, (s16)dx, (s16)dy, (s16)bx, (s16)by, (s16)cx, (s16)cy, regs)) return 1;
+   return (u32)(dmax + 1) * (u32)((MercuryVdp1Span(ax, ay, bx, by) + MercuryVdp1Span(dx, dy, cx, cy)) / 2 + 2);
+}
+u32 MercuryVdp1CommandCost(u8 *ram, Vdp1 *regs, u16 command)
+{
+   vdp1cmd_struct cmd;
+   const int lx = regs->localX, ly = regs->localY;
+   Vdp1ReadCommand(&cmd, regs->addr, ram);
+   switch (command & 0xF) {
+   case 0: {
+      const int x = (s16)(cmd.CMDXA + regs->localX), y = (s16)(cmd.CMDYA + regs->localY);
+      const int w = ((cmd.CMDSIZE >> 8) & 0x3F) * 8, h = cmd.CMDSIZE & 0xFF;
+      if (is_pre_clipped((s16)x, (s16)y, (s16)x, (s16)(y + h - 1), (s16)(x + w - 1), (s16)y,
+                         (s16)(x + w - 1), (s16)(y + h - 1), regs)) return 1;
+      return (u32)(h + 1) * (u32)(w + 2);
+   }
+   case 1: { /* corners as mgx_exact_scaled */
+      const unsigned zp = (cmd.CMDCTRL >> 8) & 0xF;
+      const int zx = MercuryVdp1Sx13(cmd.CMDXA), zy = MercuryVdp1Sx13(cmd.CMDYA);
+      const int dw = MercuryVdp1Sx13(cmd.CMDXB), dh = MercuryVdp1Sx13(cmd.CMDYB);
+      const int altx = MercuryVdp1Sx13(cmd.CMDXC), alty = MercuryVdp1Sx13(cmd.CMDYC);
+      int px[4], py[4], i;
+      for (i = 0; i < 4; ++i) { px[i] = zx; py[i] = zy; }
+      switch (zp >> 2) {
+      case 0: py[2] = alty; py[3] = alty; break;
+      case 1: py[2] += dh; py[3] += dh; break;
+      case 2: py[0] -= dh >> 1; py[1] -= dh >> 1; py[2] += (dh + 1) >> 1; py[3] += (dh + 1) >> 1; break;
+      case 3: py[0] -= dh; py[1] -= dh; break;
+      }
+      switch (zp & 3) {
+      case 0: px[1] = altx; px[2] = altx; break;
+      case 1: px[1] += dw; px[2] += dw; break;
+      case 2: px[0] -= dw >> 1; px[1] += (dw + 1) >> 1; px[2] += (dw + 1) >> 1; px[3] -= dw >> 1; break;
+      case 3: px[0] -= dw; px[3] -= dw; break;
+      }
+      for (i = 0; i < 4; ++i) { px[i] += lx; py[i] += ly; }
+      return MercuryVdp1QuadCost(px[0], py[0], px[1], py[1], px[2], py[2], px[3], py[3], regs);
+   }
+   case 2: case 3: case 4:
+      return MercuryVdp1QuadCost((s16)(cmd.CMDXA + lx), (s16)(cmd.CMDYA + ly), (s16)(cmd.CMDXB + lx), (s16)(cmd.CMDYB + ly),
+                                 (s16)(cmd.CMDXC + lx), (s16)(cmd.CMDYC + ly), (s16)(cmd.CMDXD + lx), (s16)(cmd.CMDYD + ly), regs);
+   case 5: case 7: {
+      const int xa = lx + (s16)cmd.CMDXA, ya = ly + (s16)cmd.CMDYA, xb = lx + (s16)cmd.CMDXB, yb = ly + (s16)cmd.CMDYB;
+      const int xc = lx + (s16)cmd.CMDXC, yc = ly + (s16)cmd.CMDYC, xd = lx + (s16)cmd.CMDXD, yd = ly + (s16)cmd.CMDYD;
+      return MercuryVdp1LineCost(xa, ya, xb, yb) + MercuryVdp1LineCost(xb, yb, xc, yc) +
+             MercuryVdp1LineCost(xc, yc, xd, yd) + MercuryVdp1LineCost(xd, yd, xa, ya);
+   }
+   case 6:
+      return MercuryVdp1LineCost(lx + (s16)cmd.CMDXA, ly + (s16)cmd.CMDYA, lx + (s16)cmd.CMDXB, ly + (s16)cmd.CMDYB);
+   default:
+      return 1;
+   }
+}
+#endif
 
 //a real vdp1 draws with arbitrary lines
 //this is why endcodes are possible
@@ -4967,31 +5066,35 @@ static void VgSnapshotVdp2(MgxVgPacket *pk)
 typedef char mercury_vg_used_check[(H_SP_DYST < VG_HDR_USED && L_P2 + R_LINESCREEN < VG_LINE_USED) ? 1 : -1];
 static u32 mercury_vg_last[6][VG_HDR_USED + 256 * VG_LINE_USED];
 static unsigned mercury_vg_last_gen[6], mercury_vg_last_base[6], mercury_vg_describe_id;
-unsigned long long mercury_vg_layers_same; /* log/test */
-static void VgLayerBases(MgxVgPacket *pk)
+/* 0.4.1: the reuse test of each layer runs in the part that described it,
+ * right after its rows were written (still in that core's cache), instead of
+ * on the owner after both parts: physical 84 showed VgDescribeEnd's copies at
+ * 9% of the emulation core (Marvel), reading rows the parts had flushed. The
+ * layers are independent (each has its own last words, image and buffer);
+ * the image id and the sprite window flag are set by the owner in
+ * VgDescribeBegin, before the parts start. Same result as before. */
+static unsigned mercury_vg_cur_id;
+static int mercury_vg_cur_swe;
+unsigned long long mercury_vg_layers_same[2]; /* log/test, per part */
+static void VgLayerBase(MgxVgPacket *pk, int L, int part)
 {
-   int L, y;
-   const unsigned id = ++mercury_vg_describe_id ? mercury_vg_describe_id : ++mercury_vg_describe_id;
-   const int swe = pk->desc[VG_HDR(TITAN_SPRITE) + H_SP_SWE] != 0;
-   for (L = 0; L < 6; ++L) {
-      const u32 *hdr = pk->desc + VG_HDR(L);
-      const u32 kind = hdr[H_KIND];
-      u32 *last = mercury_vg_last[L];
-      int rows, same;
-      pk->layer_base[L] = 0;
-      if ((kind != VG_KIND_SCROLL && kind != VG_KIND_ROT) || swe) { mercury_vg_last_base[L] = 0; continue; }
-      rows = (int)hdr[H_ROWS] < 256 ? (int)hdr[H_ROWS] : 256;
-      same = mercury_vg_last_base[L] != 0 && mercury_vg_last_gen[L] == pk->content_gen &&
-             memcmp(last, hdr, VG_HDR_USED * 4) == 0;
-      for (y = 0; same && y < rows; ++y)
-         same = memcmp(last + VG_HDR_USED + y * VG_LINE_USED, pk->desc + VG_LINE(L, y), VG_LINE_USED * 4) == 0;
-      if (same) { pk->layer_base[L] = mercury_vg_last_base[L]; ++mercury_vg_layers_same; continue; }
-      memcpy(last, hdr, VG_HDR_USED * 4);
-      for (y = 0; y < rows; ++y) memcpy(last + VG_HDR_USED + y * VG_LINE_USED, pk->desc + VG_LINE(L, y), VG_LINE_USED * 4);
-      mercury_vg_last_gen[L] = pk->content_gen;
-      mercury_vg_last_base[L] = id;
-      pk->layer_base[L] = id;
-   }
+   const u32 *hdr = pk->desc + VG_HDR(L);
+   const u32 kind = hdr[H_KIND];
+   u32 *last = mercury_vg_last[L];
+   int rows, same, y;
+   pk->layer_base[L] = 0;
+   if ((kind != VG_KIND_SCROLL && kind != VG_KIND_ROT) || mercury_vg_cur_swe) { mercury_vg_last_base[L] = 0; return; }
+   rows = (int)hdr[H_ROWS] < 256 ? (int)hdr[H_ROWS] : 256;
+   same = mercury_vg_last_base[L] != 0 && mercury_vg_last_gen[L] == pk->content_gen &&
+          memcmp(last, hdr, VG_HDR_USED * 4) == 0;
+   for (y = 0; same && y < rows; ++y)
+      same = memcmp(last + VG_HDR_USED + y * VG_LINE_USED, pk->desc + VG_LINE(L, y), VG_LINE_USED * 4) == 0;
+   if (same) { pk->layer_base[L] = mercury_vg_last_base[L]; ++mercury_vg_layers_same[part]; return; }
+   memcpy(last, hdr, VG_HDR_USED * 4);
+   for (y = 0; y < rows; ++y) memcpy(last + VG_HDR_USED + y * VG_LINE_USED, pk->desc + VG_LINE(L, y), VG_LINE_USED * 4);
+   mercury_vg_last_gen[L] = pk->content_gen;
+   mercury_vg_last_base[L] = mercury_vg_cur_id;
+   pk->layer_base[L] = mercury_vg_cur_id;
 }
 #ifdef MERCURYGX2_VG_TIMING
 /* Test-only (PPC replay): time of each part of the VDP2 GPU job, in ns:
@@ -5028,6 +5131,9 @@ static void VgDescribeBegin(MgxVgPacket *pk)
       CPU renderer before they run) */
    for (L = 0; L < 6; ++L) pk->desc[VG_HDR(L) + H_KIND] = VG_KIND_NONE;
    pk->desc[VG_HDR(TITAN_SPRITE) + H_SP_SWE] = (u32)((Vdp2Regs->SPCTL & 0x10) != 0);
+   /* layer reuse (VgLayerBase): this image's id (never 0) */
+   mercury_vg_cur_id = ++mercury_vg_describe_id ? mercury_vg_describe_id : ++mercury_vg_describe_id;
+   mercury_vg_cur_swe = (Vdp2Regs->SPCTL & 0x10) != 0;
 #ifdef MERCURYGX2_VG_ASYNC
    VG_FLUSH(pk->desc, 8 * VG_HDR_WORDS * 4);
 #endif
@@ -5039,11 +5145,13 @@ static void VgDescribePart(MgxVgPacket *pk, int part)
       VG_T(2, VidsoftDrawSprite(Vdp2Regs, sprite_window_mask, vdp1frontframebuffer, Vdp2Ram, MGX_ROWS_VDP1REGS, Vdp2Lines, Vdp2ColorRam));
       VG_T(3, Vdp2DrawNBG0(Vdp2Lines, Vdp2Regs, Vdp2Ram, Vdp2ColorRam, MGX_ROWS_CELLS));
       VG_T(4, Vdp2DrawNBG1(Vdp2Lines, Vdp2Regs, Vdp2Ram, Vdp2ColorRam, MGX_ROWS_CELLS));
+      VgLayerBase(pk, TITAN_SPRITE, 0); VgLayerBase(pk, TITAN_NBG0, 0); VgLayerBase(pk, TITAN_NBG1, 0);
       VgFlushLayer(pk, TITAN_SPRITE); VgFlushLayer(pk, TITAN_NBG0); VgFlushLayer(pk, TITAN_NBG1);
    } else {
       VG_T(5, Vdp2DrawNBG2(Vdp2Lines, Vdp2Regs, Vdp2Ram, Vdp2ColorRam, MGX_ROWS_CELLS));
       VG_T(6, Vdp2DrawNBG3(Vdp2Lines, Vdp2Regs, Vdp2Ram, Vdp2ColorRam, MGX_ROWS_CELLS));
       VG_T(7, Vdp2DrawRBG0(Vdp2Lines, Vdp2Regs, Vdp2Ram, Vdp2ColorRam, MGX_ROWS_CELLS));
+      VgLayerBase(pk, TITAN_NBG2, 1); VgLayerBase(pk, TITAN_NBG3, 1); VgLayerBase(pk, TITAN_RBG0, 1);
       VgFlushLayer(pk, TITAN_NBG2); VgFlushLayer(pk, TITAN_NBG3); VgFlushLayer(pk, TITAN_RBG0);
    }
 }
@@ -5056,8 +5164,7 @@ static void VgDescribeEnd(MgxVgPacket *pk)
    pk->height = vdp2height;
    pk->layer_rows = VgLayerRows();
    pk->mask_clear = (Vdp2Regs->SPCTL & 0x10) != 0;
-   VgLayerBases(pk);
-   pk->described = 1;
+   pk->described = 1; /* layer_base: set by the parts (VgLayerBase) */
 }
 static void VgDescribeLayers(MgxVgPacket *pk)
 {
@@ -5071,8 +5178,25 @@ static void VgBackLine(void)
 {
    if (!mercury_vg_bl_pending) return;
    mercury_vg_bl_pending = 0;
+#if defined(MERCURYGX2_VG_SPLIT) && defined(MERCURYGX2_VDP2_GPU) && !defined(MERCURYGX2_VG_CHECK)
+   mercury_vg_bl_first = 1;
    Vdp2DrawBackScreen();
+   mercury_vg_bl_first = 0;
+   mercury_vg_bl_partial = 1;
+#else
+   Vdp2DrawBackScreen();
+#endif
    Vdp2DrawLineScreen();
+}
+/* The back screen as the CPU renderer reads it (whole lines). */
+static void VgBackWhole(void)
+{
+#if defined(MERCURYGX2_VG_SPLIT) && defined(MERCURYGX2_VDP2_GPU) && !defined(MERCURYGX2_VG_CHECK)
+   int y;
+   if (!mercury_vg_bl_partial) return;
+   mercury_vg_bl_partial = 0;
+   for (y = 0; y < mercury_vg_bl_lines; y++) TitanExpandBackLine(y, mercury_vg_bl_width);
+#endif
 }
 unsigned long long mercury_vg_async_jobs, mercury_vg_async_sync; /* log only */
 extern int mgx_vg_pick_slot(void) __attribute__((weak)); /* video_workers.cpp (VG_CORE0) */
@@ -5087,13 +5211,7 @@ static MgxVgPacket *mercury_vg_split_pk;
 static void MercuryVgJob(void *context)
 {
    MgxVgPacket *pk = (MgxVgPacket *)context;
-#if defined(MERCURYGX2_VDP2_GPU) && !defined(MERCURYGX2_VG_CHECK)
-   mercury_vg_bl_first = 1;
-   VgBackLine();
-   mercury_vg_bl_first = 0;
-#else
-   VgBackLine();
-#endif
+   VgBackLine(); /* first pixels only with the GPU (VgBackLine) */
    VgSnapshotFb(pk);
    VgDescribePart(pk, 0);
 }
@@ -5158,7 +5276,7 @@ static void VgDescribe(void)
    MgxVgPacket *pk = mercury_vg_packet ? mercury_vg_packet : mgx_vg_packet_begin();
    mercury_vg_packet = pk;
 #ifdef MERCURYGX2_VG_ASYNC
-   if (!pk) { VgBackLine(); return; } /* the CPU renderer draws this image */
+   if (!pk) { VgBackLine(); VgBackWhole(); return; } /* the CPU renderer draws this image */
 #else
    if (!pk) return;
 #endif
@@ -5187,6 +5305,11 @@ static void VgDescribe(void)
 #ifdef MERCURYGX2_VG_SPLIT
       mercury_vg_split_pk = pk;
       VgDescribeBegin(pk);
+      /* Part 0 (with the VDP1 framebuffer copy) always on slot 2. 0.4.1
+         candidate 84 moved it to core 2 when the VDP1 was light there:
+         Fighters Megamix then shook (sprites against the backgrounds, menus,
+         energy bars), likely the copy running late behind the VDP1 lane on
+         core 2. Back to the fixed split of 0.4.0. */
       mgx_async_submit_slot(2, MercuryVgJob, pk);
       mgx_async_submit_slot(3, MercuryVgJobB, pk); /* runs here if slot 3 is missing */
 #else
@@ -6040,6 +6163,14 @@ void VIDSoftVdp1SwapFrameBuffer(void)
       {
          VidsoftWaitForVdp1Thread();
       }
+#ifdef MERCURYGX2_VG_ASYNC
+      /* 0.4.1: the VDP2 describe job reads the front buffer (sprite layer
+         and its copy for the GPU): it ends before the buffers change. A job
+         that ran after the change described the next frame's sprites over
+         this frame's backgrounds (candidate 84, Fighters Megamix shaking,
+         with that job behind the VDP1 on core 2). Waits only when late. */
+      MercuryVgJoin();
+#endif
 
       temp = vdp1frontframebuffer;
       vdp1frontframebuffer = vdp1backframebuffer;

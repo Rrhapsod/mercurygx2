@@ -161,6 +161,17 @@ static void stop_voices(void) {
 static uint32_t on_release(void *unused) {(void)unused;if(ready && !stopped)stop_voices();return 0;}
 static uint32_t on_acquire(void *unused) {(void)unused;if(ready && stopped && !paused)start_voices();return 0;}
 
+static void setup_voice(unsigned c) {
+   static AXVoiceDeviceMixData silent[6];
+   AXVoiceBegin(voice[c]);
+   AXSetVoiceType(voice[c],0);
+   AXSetVoiceDeviceMix(voice[c],AX_DEVICE_TYPE_TV,0,route==1?silent:mix[c]);
+   AXSetVoiceDeviceMix(voice[c],AX_DEVICE_TYPE_DRC,0,route==0?silent:mix[c]);
+   AXSetVoiceSrcType(voice[c],AX_VOICE_SRC_TYPE_LINEAR);
+   AXSetVoiceSrcRatio(voice[c],base_ratio);
+   AXVoiceEnd(voice[c]);
+}
+
 static void SNDWiiUDeInit(void);
 static int SNDWiiUInit(void) {
    static int callbacks;
@@ -187,16 +198,7 @@ static int SNDWiiUInit(void) {
    mix[0][0].bus[0].volume=0x8000; // left voice -> left channel
    mix[1][1].bus[0].volume=0x8000; // right voice -> right channel
    base_ratio=44100.f/(float)AXGetInputSamplesPerSec();
-   for(c=0;c<2;++c) {
-      AXVoiceBegin(voice[c]);
-      AXSetVoiceType(voice[c],0);
-      {  static AXVoiceDeviceMixData silent[6];
-         AXSetVoiceDeviceMix(voice[c],AX_DEVICE_TYPE_TV,0,route==1?silent:mix[c]);
-         AXSetVoiceDeviceMix(voice[c],AX_DEVICE_TYPE_DRC,0,route==0?silent:mix[c]);}
-      AXSetVoiceSrcType(voice[c],AX_VOICE_SRC_TYPE_LINEAR);
-      AXSetVoiceSrcRatio(voice[c],base_ratio);
-      AXVoiceEnd(voice[c]);
-   }
+   for(c=0;c<2;++c)setup_voice(c);
    ready=1;apply_volume();start_voices();
    if(!callbacks) { // ProcUI keeps them for the process
       ProcUIRegisterCallback(PROCUI_CALLBACK_RELEASE,on_release,NULL,40);
@@ -351,6 +353,56 @@ static void SNDWiiUUnMuteAudio(void) {muted=0;if(ready)apply_volume();}
 static void SNDWiiUSetVolume(int v) {volume=v<0?0:(unsigned)v;if(ready)apply_volume();}
 
 void mgx_sound_stats(MgxSoundStats *out) {if(out)*out=stats;}
+
+/* Output watchdog (see sound_ax.h). Normal play moves the position every AX
+ * frame (3 ms); a menu pause stops the voices (stopped=1) and is not watched. */
+static u32 watch_play;
+static OSTime watch_since,watch_recovered;
+static unsigned watch_level;
+int mgx_sound_watch(unsigned *play_out,int *running_out) {
+   const OSTime now=OSGetSystemTime();
+   u32 play;int level;
+   if(!ready || stopped) {watch_since=0;return 0;}
+   play=play_pos();
+   if(play!=watch_play || !watch_since) {
+      watch_play=play;watch_since=now;
+      /* moving again for 2 s since the last recovery: start over at level 1 */
+      if(watch_level && OSTicksToMilliseconds(now-watch_recovered)>=2000)watch_level=0;
+      return 0;
+   }
+   if(OSTicksToMilliseconds(now-watch_since)<150)return 0;
+   if(play_out)*play_out=play;
+   if(running_out)*running_out=AXIsVoiceRunning(voice[0]);
+   ++stats.stalls;
+   level=(int)(watch_level<3?++watch_level:3);
+   if(level==1) {
+      ++stats.restarts;
+      stop_voices();start_voices();
+   } else if(level==2) {
+      unsigned c;
+      ++stats.reacquires;
+      stop_voices();
+      for(c=0;c<2;++c) {
+         AXFreeVoice(voice[c]);
+         voice[c]=AXAcquireVoice(31,NULL,NULL);
+         if(!voice[c]) { /* none left: AX again at once */
+            level=3;break;
+         }
+         setup_voice(c);
+      }
+      if(level==2) {apply_volume();start_voices();}
+   }
+   if(level==3) {
+      const MgxSoundStats keep=stats; /* Init clears the counters */
+      SNDWiiUDeInit();SNDWiiUInit();
+      {  const unsigned now_ready=stats.ready,now_error=stats.error;
+         stats=keep;stats.ready=now_ready;stats.error=now_error;
+         ++stats.reinits; }
+      if(ready && paused)stop_voices();
+   }
+   watch_recovered=now;watch_since=0;
+   return level;
+}
 
 SoundInterface_struct SNDWiiU = {
    SNDCORE_WIIU_AX,

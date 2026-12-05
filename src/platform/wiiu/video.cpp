@@ -298,17 +298,25 @@ void video_draw_frame(const uint8_t *rgba,unsigned width,unsigned height,const c
     // The presenter rewrites CPU textures: the previous submission must be done.
     if(!present_join()) {frame_ok=false;MGX_PROFILE_END(MGX_PERF_UPLOAD);return;}
 #endif
-    std::memset(footer_pixels,0,sizeof(footer_pixels));
-    unsigned x=0;
-    for(const char *p=status;p && *p && x+6<gpu_footer_width;++p,x+=8) {
-        const char c=static_cast<char>(std::toupper(static_cast<unsigned char>(*p)));
-        for(const auto &g:font)if(g.character==c) {
-            for(unsigned y=0;y<5;++y)for(unsigned col=0;col<3;++col)if(g.rows[y]&(4>>col))
-                for(unsigned dy=0;dy<2;++dy)for(unsigned dx=0;dx<2;++dx) {
-                    auto *pixel=footer_pixels+((y*2+dy)*gpu_footer_width+x+col*2+dx)*4;
-                    pixel[0]=0xdd;pixel[1]=0xfb;pixel[2]=0xff;pixel[3]=0xff;
+    {   /* 0.4.1: drawn only when the text changes (gpu_footer_dirty) */
+        static char shown[gpu_footer_width/8+2];static bool drawn=false;
+        const char *text=status?status:"";
+        if(!drawn || std::strncmp(shown,text,sizeof(shown)-1)!=0) {
+            std::strncpy(shown,text,sizeof(shown)-1);shown[sizeof(shown)-1]=0;drawn=true;
+            std::memset(footer_pixels,0,sizeof(footer_pixels));
+            unsigned x=0;
+            for(const char *p=status;p && *p && x+6<gpu_footer_width;++p,x+=8) {
+                const char c=static_cast<char>(std::toupper(static_cast<unsigned char>(*p)));
+                for(const auto &g:font)if(g.character==c) {
+                    for(unsigned y=0;y<5;++y)for(unsigned col=0;col<3;++col)if(g.rows[y]&(4>>col))
+                        for(unsigned dy=0;dy<2;++dy)for(unsigned dx=0;dx<2;++dx) {
+                            auto *pixel=footer_pixels+((y*2+dy)*gpu_footer_width+x+col*2+dx)*4;
+                            pixel[0]=0xdd;pixel[1]=0xfb;pixel[2]=0xff;pixel[3]=0xff;
+                        }
+                    break;
                 }
-            break;
+            }
+            gpu_footer_dirty=true;
         }
     }
     frame_ok=gpu_presenter_prepare(rgba,width,height,footer_pixels);

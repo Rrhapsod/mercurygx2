@@ -48,6 +48,7 @@ static uint64_t ldc_irqs[2];
 #include <stdlib.h>
 #endif
 static MgxSetaStats stats;
+unsigned long long mgx_seta_foreign_slices[2]; /* 0.4.1: slices finished on the interpreter (code outside work RAM) */
 static int selected=1,opened;
 #ifdef MERCURYGX2_DELAY_LOOPS
 #include "delay_loop.h"
@@ -58,6 +59,7 @@ static uint64_t delay_folds[2],delay_iterations[2];
 static int poll_loops=1;
 static uint64_t poll_folds[2];
 #endif
+#include "regs16.h"
 #ifdef MERCURYGX2_IDLE_LOOPS
 #define MGX_IDLE_SLOT(bus) (((SH2_struct *)(bus)->ctx)->isslave!=0) /* slave and master may check at once */
 #include "idle_loop.h"
@@ -263,13 +265,16 @@ static int idle_fold(SH2_struct *c,u32 budget,unsigned i) {
 #endif
  MgxIdleBus bus={idle_read,idle_write_ok,idle_fetch,c};
  MgxIdleRegs s0,s1;
- memcpy(s0.r,c->regs.R,sizeof(s0.r));s0.pr=c->regs.PR;s0.gbr=c->regs.GBR;s0.t=c->regs.SR.part.T;
+ /* s0 is built only when a test uses it (most slices stop at the checks
+    on the cache head, the recent PCs or a recent miss) */
+#define IDLE_S0() do {mgx_regs16_copy(s0.r,c->regs.R);s0.pr=c->regs.PR;s0.gbr=c->regs.GBR;s0.t=c->regs.SR.part.T;} while(0)
 #ifdef MGX_IDLE_DEBUG
  {static int cpu=-2,nocache=-1;if(cpu==-2) {const char *e=getenv("MGX_IDLE_CPU");cpu=e?atoi(e):-1;nocache=getenv("MGX_IDLE_NOCACHE")!=NULL;}
   if(cpu>=0 && (int)i!=cpu)return 0;
   if(nocache)idle_cache[i].valid=0;}
 #endif
- if(mgx_idle_cached(&idle_cache[i],pc,&s0,&bus)) {c->cycles=budget;++idle_cached[i];
+ if(idle_cache[i].valid && pc==idle_cache[i].head) IDLE_S0();
+ if(idle_cache[i].valid && pc==idle_cache[i].head && mgx_idle_cached(&idle_cache[i],pc,&s0,&bus)) {c->cycles=budget;++idle_cached[i];
 #ifdef MGX_IDLE_DEBUG
   if(mgx_seta_frame>=1815)fprintf(stderr,"IDLED f=%d cpu=%u cached head=%08x\n",mgx_seta_frame,i,(unsigned)pc);
 #endif
@@ -285,6 +290,7 @@ static int idle_fold(SH2_struct *c,u32 budget,unsigned i) {
  if(idle_miss[i][slot].pc==pc && idle_miss[i][slot].wait) {--idle_miss[i][slot].wait;return 0;}
  MgxIdleAccess w[MGX_IDLE_MAX_WRITES];unsigned nw=0;
  ++idle_checks[i];
+ IDLE_S0();
  if(!mgx_idle_check(&bus,pc,&s0,&s1,w,&nw,&idle_cache[i],NULL,NULL)) {
   idle_miss[i][slot].pc=pc;idle_miss[i][slot].wait=512;return 0;
  }
@@ -315,7 +321,7 @@ static int idle_fold(SH2_struct *c,u32 budget,unsigned i) {
   if(s0.pr!=s1.pr)fprintf(stderr," pr %08x->%08x",(unsigned)s0.pr,(unsigned)s1.pr);
   for(unsigned k=0;k<nw;++k)fprintf(stderr," W%08x/%u=%08x",(unsigned)w[k].a,w[k].size,(unsigned)w[k].v);fprintf(stderr,"\n");}
 #endif
- memcpy(c->regs.R,s1.r,sizeof(s1.r));c->regs.PR=s1.pr;c->regs.GBR=s1.gbr;c->regs.SR.part.T=s1.t?1:0;
+ mgx_regs16_copy(c->regs.R,s1.r);c->regs.PR=s1.pr;c->regs.GBR=s1.gbr;c->regs.SR.part.T=s1.t?1:0;
  c->cycles=budget;++idle_folds[i];
  return 1;
 }
@@ -443,7 +449,7 @@ static int poll_count_fold(SH2_struct *c,u32 budget,unsigned i,const PollState *
  const u32 cost=a->instrs+a->extra;
  if(!cost || c->cycles>=budget)return 0;
  const u32 turns=(budget-c->cycles+cost-1)/cost;
- memcpy(c->regs.R,a->r,sizeof(a->r)); /* the other registers as after any pass */
+ mgx_regs16_copy(c->regs.R,a->r); /* the other registers as after any pass */
  c->regs.R[k]=start->r[k]+turns*a->step;c->regs.PR=a->pr;c->regs.SR.part.T=(unsigned)a->t;
  c->cycles+=turns*cost;++mgx_poll_count_folds[i];++poll_folds[i];
  return 1;
@@ -451,19 +457,19 @@ static int poll_count_fold(SH2_struct *c,u32 budget,unsigned i,const PollState *
 #endif
 static int poll_fold(SH2_struct *c,u32 budget,unsigned i) {
  PollState a,b;
- memcpy(a.r,c->regs.R,sizeof(a.r));a.pr=c->regs.PR;a.t=c->regs.SR.part.T;
-#ifdef MERCURYGX2_POLL_COUNT
- const PollState start=a;
-#endif
+ mgx_regs16_copy(a.r,c->regs.R);a.pr=c->regs.PR;a.t=c->regs.SR.part.T;
  if(!poll_pass(c,c->regs.PC,&a))return 0;
  b=a;if(!poll_pass(c,c->regs.PC,&b))return 0;
 #ifdef MERCURYGX2_POLL_COUNT
- if(a.counter<16)return poll_count_fold(c,budget,i,&start,&a,&b);
- if(memcmp(a.r,b.r,sizeof(a.r)) || a.pr!=b.pr || a.t!=b.t)return 0;
+ if(a.counter<16) { /* the state before pass 1: the passes do not change c */
+  PollState start;mgx_regs16_copy(start.r,c->regs.R);start.pr=c->regs.PR;start.t=c->regs.SR.part.T;
+  return poll_count_fold(c,budget,i,&start,&a,&b);
+ }
+ if(!mgx_regs16_equal(a.r,b.r) || a.pr!=b.pr || a.t!=b.t)return 0;
 #else
  if(memcmp(&a,&b,sizeof(a)))return 0;
 #endif
- memcpy(c->regs.R,a.r,sizeof(a.r));c->regs.PR=a.pr;c->regs.SR.part.T=(unsigned)a.t;
+ mgx_regs16_copy(c->regs.R,a.r);c->regs.PR=a.pr;c->regs.SR.part.T=(unsigned)a.t;
  c->cycles=budget;++poll_folds[i];
  return 1;
 }
@@ -934,7 +940,7 @@ static void exec(SH2_struct *c,u32 budget) {
 #endif
   ++stats.slices[i];owner=0;return;}
 #endif
- memcpy(s->r,c->regs.R,sizeof(s->r));s->sr=c->regs.SR.all;s->pc=c->regs.PC;
+ mgx_regs16_copy(s->r,c->regs.R);s->sr=c->regs.SR.all;s->pc=c->regs.PC;
  s->pr=c->regs.PR;s->gbr=c->regs.GBR;s->vbr=c->regs.VBR;s->mach=c->regs.MACH;s->macl=c->regs.MACL;
  s->cycles=c->cycles;s->iqr_count=0;s->flags=i?SH2_FLAG_SLAVE:0;
  u32 before=c->cycles;
@@ -975,11 +981,18 @@ static void exec(SH2_struct *c,u32 budget) {
  c->cycles=budget+s->cycles;}
  if(mgx_seta_lockstep) s->cycles=(s32)(c->cycles-budget);
  #endif
- memcpy(c->regs.R,s->r,sizeof(s->r));c->regs.SR.all=s->sr;c->regs.PC=s->pc;
+ mgx_regs16_copy(c->regs.R,s->r);c->regs.SR.all=s->sr;c->regs.PC=s->pc;
  c->regs.PR=s->pr;c->regs.GBR=s->gbr;c->regs.VBR=s->vbr;c->regs.MACH=s->mach;c->regs.MACL=s->macl;
  /* Seta carries (executed - requested); Yabause subtracts requested after
   * timers/DMA. Translate once, otherwise budgets would be subtracted twice. */
  c->cycles=budget+s->cycles;c->isSleeping=(s->flags&SH2_FLAG_SLEEPING)!=0;
+ if(seta_foreign) {
+  /* 0.4.1: the slice reached code Seta does not compile (VDP1 RAM: The
+     House of the Dead); the interpreter runs the rest of it. Writes to work
+     RAM still reach Seta (mgx_seta_notify); the next slice is Seta's again. */
+  seta_foreign=0;++mgx_seta_foreign_slices[i];
+  if(!c->isSleeping && c->cycles<budget)SH2InterpreterExec(c,budget);
+ }
  ++stats.slices[i];stats.cycles[i]+=c->cycles-before;owner=0;
 #ifdef MGX_IDLE_VERIFY
  idle_verify_end(c,i);

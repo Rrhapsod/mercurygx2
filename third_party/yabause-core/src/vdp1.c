@@ -78,10 +78,48 @@ u32 mercury_vdp1_dirty[16];
 #else
 #define MGX_VDP1_DIRTY(a) ((void)0)
 #endif
+#ifdef MERCURYGX2_VDP1_LATE_READ
+/* 98: a draw start waits (see MercuryVdp1LateStart); writes in that time
+ * reach the list unless the VDP1 had already read the bytes. */
+int mgx_vdp1_late_pending;
+static void MercuryVdp1LateWrite(u32 addr, unsigned n);
+void MercuryVdp1LateRun(void);
+#define MGX_V1LATE_WRITE(a, n) do { if (mgx_vdp1_late_pending) MercuryVdp1LateWrite((a), (n)); } while (0)
+/* what can see the draw's result or change how it draws: draw it first */
+#define MGX_V1LATE_FORCE() do { if (mgx_vdp1_late_pending) MercuryVdp1LateRun(); } while (0)
+#else
+#define MGX_V1LATE_WRITE(a, n) ((void)0)
+#define MGX_V1LATE_FORCE() ((void)0)
+#endif
+#ifdef MERCURYGX2_VDP2_REGLOG
+/* test-only (MGX_VDP2_REGLOG=a:b): VDP1 RAM writes per line in 2 KiB pages,
+   the command 0 words exactly, draw start/finish lines */
+#include "yabause.h"
+extern unsigned long long mercury_saturn_frames(void);
+static long mgx_v1v_a = -2, mgx_v1v_b = -1;
+static int MgxV1vOn(void) {
+   if (mgx_v1v_a == -2) { const char *e = getenv("MGX_VDP2_REGLOG"); mgx_v1v_a = -1; if (e) sscanf(e, "%ld:%ld", &mgx_v1v_a, &mgx_v1v_b); }
+   { const long f = (long)mercury_saturn_frames(); return f >= mgx_v1v_a && f <= mgx_v1v_b; }
+}
+static void MgxVdp1VramLog(u32 addr, unsigned n, u32 val) {
+   static long lf = -1; static int ll = -1; static unsigned cnt[256];
+   const long f = (long)mercury_saturn_frames(); const int l = (int)yabsys.LineCount;
+   if (f != lf || l != ll) {
+      if (lf >= 0) { int any = 0; for (int k = 0; k < 256; ++k) if (cnt[k]) { if (!any) fprintf(stderr, "V1V f=%ld line=%d", lf, ll); any = 1; fprintf(stderr, " %05x:%u", k << 11, cnt[k]); cnt[k] = 0; } if (any) fputc('\n', stderr); }
+      lf = MgxV1vOn() ? f : -1; ll = l;
+   }
+   if (lf >= 0) { ++cnt[(addr >> 11) & 0xFF]; if (addr < 0x20) fprintf(stderr, "V1C f=%ld line=%d a=%02x/%u v=%08x\n", f, l, (unsigned)addr, n, (unsigned)val); }
+}
+#define MGX_V1V_LOG(a, n, v) MgxVdp1VramLog((a), (n), (v))
+#else
+#define MGX_V1V_LOG(a, n, v) ((void)0)
+#endif
 void FASTCALL Vdp1RamWriteByte(u32 addr, u8 val) {
    addr &= 0x7FFFF;
+   MGX_V1LATE_WRITE(addr, 1);
    MGX_VDP1_DIRTY(addr);
    MGX_PROBE_V1W(addr, 1);
+   MGX_V1V_LOG(addr, 1, val);
    T1WriteByte(Vdp1Ram, addr, val);
 }
 
@@ -89,8 +127,10 @@ void FASTCALL Vdp1RamWriteByte(u32 addr, u8 val) {
 
 void FASTCALL Vdp1RamWriteWord(u32 addr, u16 val) {
    addr &= 0x7FFFF;
+   MGX_V1LATE_WRITE(addr, 2);
    MGX_VDP1_DIRTY(addr);
    MGX_PROBE_V1W(addr, 2);
+   MGX_V1V_LOG(addr, 2, val);
    T1WriteWord(Vdp1Ram, addr, val);
 }
 
@@ -98,8 +138,10 @@ void FASTCALL Vdp1RamWriteWord(u32 addr, u16 val) {
 
 void FASTCALL Vdp1RamWriteLong(u32 addr, u32 val) {
    addr &= 0x7FFFF;
+   MGX_V1LATE_WRITE(addr, 4);
    MGX_VDP1_DIRTY(addr);
    MGX_PROBE_V1W(addr, 4);
+   MGX_V1V_LOG(addr, 4, val);
    T1WriteLong(Vdp1Ram, addr, val);
 }
 
@@ -107,6 +149,7 @@ void FASTCALL Vdp1RamWriteLong(u32 addr, u32 val) {
 
 u8 FASTCALL Vdp1FrameBufferReadByte(u32 addr) {
    addr &= 0x3FFFF;
+   MGX_V1LATE_FORCE();
    if (VIDCore->Vdp1ReadFrameBuffer){
      u8 val;
      VIDCore->Vdp1ReadFrameBuffer(0, addr, &val);
@@ -119,6 +162,7 @@ u8 FASTCALL Vdp1FrameBufferReadByte(u32 addr) {
 
 u16 FASTCALL Vdp1FrameBufferReadWord(u32 addr) {
    addr &= 0x3FFFF;
+   MGX_V1LATE_FORCE();
    if (VIDCore->Vdp1ReadFrameBuffer){
      u16 val;
      VIDCore->Vdp1ReadFrameBuffer(1, addr, &val);
@@ -131,6 +175,7 @@ u16 FASTCALL Vdp1FrameBufferReadWord(u32 addr) {
 
 u32 FASTCALL Vdp1FrameBufferReadLong(u32 addr) {
    addr &= 0x3FFFF;
+   MGX_V1LATE_FORCE();
    if (VIDCore->Vdp1ReadFrameBuffer){
      u32 val;
      VIDCore->Vdp1ReadFrameBuffer(2, addr, &val);
@@ -143,6 +188,7 @@ u32 FASTCALL Vdp1FrameBufferReadLong(u32 addr) {
 
 void FASTCALL Vdp1FrameBufferWriteByte(u32 addr, u8 val) {
    addr &= 0x3FFFF;
+   MGX_V1LATE_FORCE();
 
    if (VIDCore->Vdp1WriteFrameBuffer)
    {
@@ -157,6 +203,7 @@ void FASTCALL Vdp1FrameBufferWriteByte(u32 addr, u8 val) {
 
 void FASTCALL Vdp1FrameBufferWriteWord(u32 addr, u16 val) {
    addr &= 0x3FFFF;
+   MGX_V1LATE_FORCE();
 
    if (VIDCore->Vdp1WriteFrameBuffer)
    {
@@ -171,6 +218,7 @@ void FASTCALL Vdp1FrameBufferWriteWord(u32 addr, u16 val) {
 
 void FASTCALL Vdp1FrameBufferWriteLong(u32 addr, u32 val) {
    addr &= 0x3FFFF;
+   MGX_V1LATE_FORCE();
 
    if (VIDCore->Vdp1WriteFrameBuffer)
    {
@@ -347,7 +395,13 @@ void VideoDeInit(void) {
 
 //////////////////////////////////////////////////////////////////////////////
 
+#ifdef MERCURYGX2_VDP1_LATE_READ
+static void MercuryVdp1LateDrop(void);
+#endif
 void Vdp1Reset(void) {
+#ifdef MERCURYGX2_VDP1_LATE_READ
+   MercuryVdp1LateDrop();
+#endif
    Vdp1Regs->PTMR = 0;
    Vdp1Regs->MODR = 0x1000; // VDP1 Version 1
    VIDCore->Vdp1Reset();
@@ -365,6 +419,7 @@ u8 FASTCALL Vdp1ReadByte(u32 addr) {
 
 u16 FASTCALL Vdp1ReadWord(u32 addr) {
    addr &= 0xFF;
+   if (addr >= 0x10 && addr <= 0x14) MGX_V1LATE_FORCE(); /* EDSR, LOPR, COPR: where the draw is */
    switch(addr) {
       case 0x10:
 		  LOG("Read EDSR %X\n", Vdp1Regs->EDSR );
@@ -411,6 +466,7 @@ void FASTCALL Vdp1WriteWord(u32 addr, u16 val) {
       { const long f = (long)mercury_saturn_frames(); if (f >= a && f <= b) fprintf(stderr, "V1W f=%ld a=%02x v=%04x\n", f, (unsigned)addr, (unsigned)val); }
    }
 #endif
+   if (addr == 0x0 || addr == 0xC) MGX_V1LATE_FORCE(); /* TVMR changes the drawing, ENDR ends it */
    switch(addr) {
       case 0x0:
          Vdp1Regs->TVMR = val;
@@ -494,14 +550,74 @@ void FASTCALL Sh2Vdp1WriteLong(SH2_struct *sh, u32 addr, UNUSED u32 val) {
 /* MercuryGX2: address of the command table entry Vdp1DrawCommands is drawing
  * (bit 0 set), 0 when it is not drawing; read by the app's watchdog. */
 volatile u32 mgx_vdp1_drawing;
+#ifdef MERCURYGX2_VDP1_BUDGET
+/* 98: a draw's work limit, in the pixel steps of MercuryVdp1CommandCost
+ * (vidsoft.c). The VDP1 draws while the frame goes on, and the next frame's
+ * automatic draw start (PTMR=2) cuts off what is left, so a list cannot
+ * take longer than about a frame on the console. Here the whole list is
+ * drawn at once: a list of garbage made of huge polygons (Sonic Jam at the
+ * end of a load) took 10 s per draw. The limit is about 16 frames of VDP1
+ * time (a frame is ~0.48 million cycles, a pixel at least a cycle), so a
+ * list the console can draw in one frame is never cut. The commands after
+ * the limit are not drawn. The cost depends only on the command table and
+ * the registers, so both lanes stop at the same command. The register
+ * results come from Vdp1FakeDrawCommands, which this does not change. */
+u32 mgx_vdp1_budget = 8u << 20;
+unsigned long long mgx_vdp1_budget_cuts, mgx_vdp1_budget_cut_commands;
+u32 mgx_vdp1_budget_max; /* largest cost of a draw that was not cut */
+u32 MercuryVdp1CommandCost(u8 *ram, Vdp1 *regs, u16 command);
+int MercuryVdp1LaneIsFirst(Vdp1 *regs);
+#if !defined(__WIIU__)
+/* PPC/host replays: MGX_VDP1_BUDGET=<steps> changes the limit,
+   MGX_VDP1_COST_LOG=<steps> prints every draw that costs at least that. */
+static u32 mgx_vdp1_cost_log = 0xFFFFFFFFu;
+static unsigned long long mgx_vdp1_cost_draws;
+static void MercuryVdp1BudgetReport(void)
+{
+   fprintf(stderr, "VDP1 BUDGET limit=%u cuts=%llu cut_commands=%llu max_uncut=%u draws=%llu\n", mgx_vdp1_budget,
+           mgx_vdp1_budget_cuts, mgx_vdp1_budget_cut_commands, mgx_vdp1_budget_max, mgx_vdp1_cost_draws);
+}
+static void MercuryVdp1BudgetInit(void)
+{
+   static int done;
+   const char *e;
+   if (done) return;
+   done = 1;
+   if ((e = getenv("MGX_VDP1_BUDGET")) != NULL) mgx_vdp1_budget = (u32)strtoul(e, NULL, 0);
+   if ((e = getenv("MGX_VDP1_COST_LOG")) != NULL) mgx_vdp1_cost_log = (u32)strtoul(e, NULL, 0);
+   atexit(MercuryVdp1BudgetReport);
+}
+#endif
+#endif
 void Vdp1DrawCommands(u8 * ram, Vdp1 * regs, u8* back_framebuffer)
 {
    u16 command = T1ReadWord(ram, regs->addr);
    u32 commandCounter = 0;
    u32 returnAddr = 0xffffffff;
+#ifdef MERCURYGX2_VDP1_BUDGET
+   u32 spent = 0;
+   int cut = 0;
+#if !defined(__WIIU__)
+   MercuryVdp1BudgetInit();
+#endif
+#endif
 
    while (!(command & 0x8000) && commandCounter < 2000) { // fix me
       mgx_vdp1_drawing = regs->addr | 1;
+#ifdef MERCURYGX2_VDP1_BUDGET
+      if (!(command & 0x4000) && (command & 0xF) < 8) {
+         const u32 cost = MercuryVdp1CommandCost(ram, regs, command);
+         if (cost > mgx_vdp1_budget - spent) {
+            if (MercuryVdp1LaneIsFirst(regs)) {
+               ++mgx_vdp1_budget_cuts;
+               mgx_vdp1_budget_cut_commands += commandCounter;
+            }
+            cut = 1;
+            break;
+         }
+         spent += cost;
+      }
+#endif
       // First, process the command
       if (!(command & 0x4000)) { // if (!skip)
          switch (command & 0x000F) {
@@ -574,6 +690,16 @@ void Vdp1DrawCommands(u8 * ram, Vdp1 * regs, u8* back_framebuffer)
       command = T1ReadWord(ram, regs->addr);
       commandCounter++;
    }
+#ifdef MERCURYGX2_VDP1_BUDGET
+   if (!cut && spent > mgx_vdp1_budget_max && MercuryVdp1LaneIsFirst(regs)) mgx_vdp1_budget_max = spent;
+#if !defined(__WIIU__)
+   if (MercuryVdp1LaneIsFirst(regs)) {
+      ++mgx_vdp1_cost_draws;
+      if (cut || spent >= mgx_vdp1_cost_log)
+         fprintf(stderr, "VDP1COST draw=%llu cost=%u commands=%u cut=%d\n", mgx_vdp1_cost_draws, spent, commandCounter, cut);
+   }
+#endif
+#endif
    mgx_vdp1_drawing = 0;
 }
 
@@ -650,25 +776,244 @@ void Vdp1FakeDrawCommands(u8 * ram, Vdp1 * regs)
 #ifdef MERCURYGX2_PROBE_PC_TRACE
 extern void mgx_probe_vdp1_draw(void); /* host probe only: command table at draw time */
 #endif
-#ifdef MERCURYGX2_VG_TIMING
-#include <time.h>
-extern unsigned long long mgx_vg_timing[9];
-static void Vdp1DrawTimed(void);
-void Vdp1Draw(void)
+/* The command walk and its results, after the draw-start state was set
+ * (Vdp1Draw). */
+static void Vdp1DrawBody(void)
 {
-   struct timespec a, b;
-   clock_gettime(CLOCK_MONOTONIC, &a);
-   Vdp1DrawTimed();
-   clock_gettime(CLOCK_MONOTONIC, &b);
-   mgx_vg_timing[8] += (unsigned long long)(b.tv_sec - a.tv_sec) * 1000000000ull + (unsigned long long)(b.tv_nsec - a.tv_nsec);
-}
-#define Vdp1Draw Vdp1DrawTimed
+#ifdef MERCURYGX2_PROBE_PC_TRACE
+   mgx_probe_vdp1_draw();
 #endif
+   VIDCore->Vdp1DrawStart();
+
+#ifdef MERCURYGX2_PROBE_PC_TRACE
+   { /* probe builds only: MGX_VDP1_END_LINES=n delays the draw-end flag/IRQ by n lines */
+      static int lines=-1;if(lines<0) {const char *e=getenv("MGX_VDP1_END_LINES");lines=e?atoi(e):0;}
+      if(lines>0) {
+         extern int mgx_vdp1_end_pending;
+         Vdp1Regs->COPR = Vdp1Regs->addr >> 3;
+         VIDCore->Vdp1DrawEnd();
+         mgx_vdp1_end_pending=lines;
+         return;
+      }
+   }
+#endif
+   // we set two bits to 1
+   Vdp1Regs->EDSR |= 2;
+   Vdp1Regs->COPR = Vdp1Regs->addr >> 3;
+   ScuSendDrawEnd();
+   VIDCore->Vdp1DrawEnd();
+}
+
+#ifdef MERCURYGX2_VDP1_LATE_READ
+/* 98: the VDP1 reads its command table while it draws: a command when it
+ * gets to it, the texture of a sprite while it draws the sprite. Here the
+ * whole list is drawn at once, so a draw start at VBlank-OUT used the table
+ * as it was at that instant. Mortal Kombat Trilogy writes the frame's table
+ * in its VBlank-OUT interrupt, right after the draw start, while the real
+ * VDP1 is still erasing with the first polygon (Mednafen: "we need drawing
+ * to start ASAP before silly games overwrite the beginning of the command
+ * table"); its sprite textures for the next frame arrive at VBlank-IN. The
+ * old table with the new textures gave the streaks behind the fighters.
+ *
+ * Now a draw start computes when the VDP1 reaches each command (16 cycles
+ * per command plus MercuryVdp1CommandCost, the pixel steps, about a cycle
+ * each) and waits: the list is drawn when the VDP1 would have finished it,
+ * at most mgx_vdp1_late_cap cycles later, or as soon as something could see
+ * the result or change the drawing (EDSR/LOPR/COPR read, TVMR or ENDR
+ * write, frame buffer access, next draw, VBlank-IN, save state). A write
+ * in that time to bytes the VDP1 had already read (the command slot, the
+ * texture, colour table or Gouraud table of a command it had reached) keeps
+ * the old byte for the draw (undo log); other writes are drawn, as on the
+ * console. */
+#define MGX_V1LATE_RANGES 6144
+#define MGX_V1LATE_LOG 16384
+u32 mgx_vdp1_late_cap = 16 * 1708; /* SH-2 cycles: 16 lines */
+int mgx_vdp1_late_on = 1;
+/* draws started; drawn at their time; drawn early (register, frame buffer,
+   next draw, VBlank-IN, save state); drawn early by a full undo log; undo
+   bytes; draws with undo bytes */
+unsigned long long mgx_vdp1_late_stats[6];
+static struct {
+   u32 clock, until;             /* SH-2 cycles since the start; draw time */
+   unsigned n, passed;           /* ranges; ranges the VDP1 has reached */
+   u32 lo[MGX_V1LATE_RANGES], hi[MGX_V1LATE_RANGES], t[MGX_V1LATE_RANGES];
+   u32 pages[16];                /* 1 KiB pages holding reached ranges */
+   unsigned nlog;
+   u32 log_a[MGX_V1LATE_LOG];
+   u8 log_v[MGX_V1LATE_LOG];
+   u8 logged[0x80000 / 8];
+} mgx_v1late;
+
+static void MercuryVdp1LateRange(u32 lo, u32 hi, u32 t)
+{
+   if (mgx_v1late.n >= MGX_V1LATE_RANGES || lo >= 0x80000) return;
+   if (hi > 0x80000) hi = 0x80000;
+   if (hi <= lo) return; /* nothing read (a texture of size 0): its page walk (hi - 1) must not wrap */
+   mgx_v1late.lo[mgx_v1late.n] = lo;
+   mgx_v1late.hi[mgx_v1late.n] = hi;
+   mgx_v1late.t[mgx_v1late.n] = t;
+   ++mgx_v1late.n;
+}
+
+/* The command walk of Vdp1DrawCommands on the table as it is now, with the
+ * time each command is read; returns the time of the whole list. */
+static u32 MercuryVdp1LateSchedule(void)
+{
+   u8 *ram = Vdp1Ram;
+   Vdp1 r = *Vdp1Regs;
+   u32 t = 0, returnAddr = 0xFFFFFFFF, commandCounter = 0;
+   u16 command;
+   mgx_v1late.n = 0;
+   r.addr = 0;
+   command = T1ReadWord(ram, 0);
+   while (!(command & 0x8000) && commandCounter < 2000) {
+      const u32 a = r.addr;
+      MercuryVdp1LateRange(a, a + 0x20, t);
+      if (!(command & 0x4000)) {
+         const unsigned c = command & 0xF;
+         if (c < 8) {
+            const u16 pmod = T1ReadWord(ram, a + 4);
+            if (c <= 3) {
+               const u32 srca = (u32)T1ReadWord(ram, a + 8) * 8, size = T1ReadWord(ram, a + 0xA);
+               const u32 px = ((size >> 8) & 0x3F) * 8 * (size & 0xFF);
+               const unsigned mode = (pmod >> 3) & 7;
+               MercuryVdp1LateRange(srca, srca + (mode <= 1 ? px / 2 : mode <= 4 ? px : px * 2), t);
+               if (mode == 1) { const u32 clut = (u32)T1ReadWord(ram, a + 6) * 8; MercuryVdp1LateRange(clut, clut + 32, t); }
+            }
+            if (pmod & 4) { const u32 g = (u32)T1ReadWord(ram, a + 0x1C) * 8; MercuryVdp1LateRange(g, g + 8, t); }
+            t += MercuryVdp1CommandCost(ram, &r, command);
+         }
+         else if (c == 8 || c == 11) VIDCore->Vdp1UserClipping(ram, &r);
+         else if (c == 9) VIDCore->Vdp1SystemClipping(ram, &r);
+         else if (c == 10) VIDCore->Vdp1LocalCoordinate(ram, &r);
+         else break;
+      }
+      t += 16;
+      switch ((command & 0x3000) >> 12) {
+      case 0: r.addr += 0x20; break;
+      case 1: r.addr = T1ReadWord(ram, r.addr + 2) * 8; break;
+      case 2: if (returnAddr == 0xFFFFFFFF) returnAddr = r.addr + 0x20; r.addr = T1ReadWord(ram, r.addr + 2) * 8; break;
+      case 3: if (returnAddr != 0xFFFFFFFF) { r.addr = returnAddr; returnAddr = 0xFFFFFFFF; } else r.addr += 0x20; break;
+      }
+      r.addr &= 0x7FFFF;
+      command = T1ReadWord(ram, r.addr);
+      commandCounter++;
+   }
+   return t;
+}
+
+static void MercuryVdp1LateReach(void)
+{
+   while (mgx_v1late.passed < mgx_v1late.n && mgx_v1late.t[mgx_v1late.passed] <= mgx_v1late.clock) {
+      const unsigned i = mgx_v1late.passed++;
+      u32 p;
+      for (p = mgx_v1late.lo[i] >> 10; p <= (mgx_v1late.hi[i] - 1) >> 10; ++p)
+         mgx_v1late.pages[p >> 5] |= 1u << (p & 31);
+   }
+}
+
+static void MercuryVdp1LateStart(void)
+{
+   {
+      const u32 total = MercuryVdp1LateSchedule();
+      mgx_v1late.until = total < mgx_vdp1_late_cap ? total : mgx_vdp1_late_cap;
+   }
+   mgx_v1late.clock = 0;
+   mgx_v1late.passed = 0;
+   memset(mgx_v1late.pages, 0, sizeof(mgx_v1late.pages));
+   ++mgx_vdp1_late_stats[0];
+   mgx_vdp1_late_pending = 1;
+   MercuryVdp1LateReach();
+}
+
+static void MercuryVdp1LateFinish(int reason)
+{
+   unsigned i;
+   if (!mgx_vdp1_late_pending) return;
+   mgx_vdp1_late_pending = 0;
+   ++mgx_vdp1_late_stats[reason];
+   if (mgx_v1late.nlog) {
+      ++mgx_vdp1_late_stats[5];
+      mgx_vdp1_late_stats[4] += mgx_v1late.nlog;
+   }
+   /* the bytes the VDP1 read before they were written, for the draw only */
+   for (i = 0; i < mgx_v1late.nlog; ++i) {
+      const u32 a = mgx_v1late.log_a[i];
+      const u8 now = T1ReadByte(Vdp1Ram, a);
+      T1WriteByte(Vdp1Ram, a, mgx_v1late.log_v[i]);
+      mgx_v1late.log_v[i] = now;
+      MGX_VDP1_DIRTY(a);
+   }
+#ifdef MERCURYGX2_VDP2_REGLOG
+   if (MgxV1vOn()) fprintf(stderr, "V1D finish f=%ld line=%d reason=%d clock=%u until=%u undo=%u link=%04x\n", (long)mercury_saturn_frames(), (int)yabsys.LineCount, reason,
+                           (unsigned)mgx_v1late.clock, (unsigned)mgx_v1late.until, mgx_v1late.nlog, (unsigned)T1ReadWord(Vdp1Ram, 2));
+#endif
+   Vdp1DrawBody(); /* the draw (or its snapshot) is done when this returns */
+   for (i = mgx_v1late.nlog; i-- > 0;) {
+      const u32 a = mgx_v1late.log_a[i];
+      T1WriteByte(Vdp1Ram, a, mgx_v1late.log_v[i]);
+      mgx_v1late.logged[a >> 3] = 0;
+      MGX_VDP1_DIRTY(a);
+   }
+   mgx_v1late.nlog = 0;
+}
+
+/* SH-2 cycles of an emulation slice (yabause.c) */
+void MercuryVdp1LateTick(u32 cycles)
+{
+   mgx_v1late.clock += cycles;
+   MercuryVdp1LateReach();
+   if (mgx_v1late.clock >= mgx_v1late.until) MercuryVdp1LateFinish(1);
+}
+
+void MercuryVdp1LateRun(void)
+{
+   MercuryVdp1LateFinish(2);
+}
+
+static void MercuryVdp1LateWrite(u32 addr, unsigned n)
+{
+   u32 a;
+   for (a = addr; a < addr + n; ++a) {
+      unsigned i;
+      if (!(mgx_v1late.pages[a >> 15] & (1u << ((a >> 10) & 31)))) continue;
+      if (mgx_v1late.logged[a >> 3] & (1u << (a & 7))) continue;
+      for (i = 0; i < mgx_v1late.passed; ++i)
+         if (a >= mgx_v1late.lo[i] && a < mgx_v1late.hi[i]) break;
+      if (i == mgx_v1late.passed) continue;
+      if (mgx_v1late.nlog >= MGX_V1LATE_LOG) {
+         MercuryVdp1LateFinish(3); /* before this write */
+         return;
+      }
+      mgx_v1late.logged[a >> 3] |= (u8)(1u << (a & 7));
+      mgx_v1late.log_a[mgx_v1late.nlog] = a;
+      mgx_v1late.log_v[mgx_v1late.nlog] = T1ReadByte(Vdp1Ram, a);
+      ++mgx_v1late.nlog;
+   }
+}
+
+static void MercuryVdp1LateDrop(void)
+{
+   unsigned i;
+   for (i = 0; i < mgx_v1late.nlog; ++i) mgx_v1late.logged[mgx_v1late.log_a[i] >> 3] = 0;
+   mgx_v1late.nlog = 0;
+   mgx_vdp1_late_pending = 0;
+}
+#if !defined(__WIIU__)
+static void MercuryVdp1LateReport(void)
+{
+   fprintf(stderr, "VDP1 LATE on=%d cap=%u draws=%llu at_time=%llu early=%llu log_full=%llu undo_bytes=%llu undo_draws=%llu\n",
+           mgx_vdp1_late_on, mgx_vdp1_late_cap, mgx_vdp1_late_stats[0], mgx_vdp1_late_stats[1], mgx_vdp1_late_stats[2],
+           mgx_vdp1_late_stats[3], mgx_vdp1_late_stats[4], mgx_vdp1_late_stats[5]);
+}
+#endif
+#endif
+
 void Vdp1Draw(void) 
 {
    MGX_PROFILE_BEGIN(MGX_PERF_VDP1);
-#ifdef MERCURYGX2_PROBE_PC_TRACE
-   mgx_probe_vdp1_draw();
+#ifdef MERCURYGX2_VDP1_LATE_READ
+   MGX_V1LATE_FORCE(); /* the previous draw first */
 #endif
    if (!Vdp1External.disptoggle)
    {
@@ -686,26 +1031,29 @@ void Vdp1Draw(void)
    /* this should be done after a frame change or a plot trigger */
    Vdp1Regs->COPR = 0;
 
-   VIDCore->Vdp1DrawStart();
-
-#ifdef MERCURYGX2_PROBE_PC_TRACE
-   { /* probe builds only: MGX_VDP1_END_LINES=n delays the draw-end flag/IRQ by n lines */
-      static int lines=-1;if(lines<0) {const char *e=getenv("MGX_VDP1_END_LINES");lines=e?atoi(e):0;}
-      if(lines>0) {
-         extern int mgx_vdp1_end_pending;
-         Vdp1Regs->COPR = Vdp1Regs->addr >> 3;
-         VIDCore->Vdp1DrawEnd();
-         mgx_vdp1_end_pending=lines;
-         MGX_PROFILE_END(MGX_PERF_VDP1);
-         return;
+#ifdef MERCURYGX2_VDP1_LATE_READ
+#if !defined(__WIIU__)
+   { /* PPC/host replays: MGX_VDP1_LATE=0 draws at the start, MGX_VDP1_LATE_CAP=<lines> */
+      static int init;
+      if (!init) {
+         const char *e;
+         init = 1;
+         if ((e = getenv("MGX_VDP1_LATE")) != NULL) mgx_vdp1_late_on = atoi(e);
+         if ((e = getenv("MGX_VDP1_LATE_CAP")) != NULL) mgx_vdp1_late_cap = (u32)strtoul(e, NULL, 0) * 1708;
+         atexit(MercuryVdp1LateReport);
       }
    }
 #endif
-   // we set two bits to 1
-   Vdp1Regs->EDSR |= 2;
-   Vdp1Regs->COPR = Vdp1Regs->addr >> 3;
-   ScuSendDrawEnd();
-   VIDCore->Vdp1DrawEnd();
+#ifdef MERCURYGX2_VDP2_REGLOG
+   if (MgxV1vOn()) fprintf(stderr, "V1D start f=%ld line=%d link=%04x\n", (long)mercury_saturn_frames(), (int)yabsys.LineCount, (unsigned)T1ReadWord(Vdp1Ram, 2));
+#endif
+   if (mgx_vdp1_late_on) {
+      MercuryVdp1LateStart();
+      MGX_PROFILE_END(MGX_PERF_VDP1);
+      return;
+   }
+#endif
+   Vdp1DrawBody();
 
    MGX_PROFILE_END(MGX_PERF_VDP1);
 }
@@ -763,6 +1111,7 @@ int Vdp1SaveState(FILE *fp)
 {
    int offset;
    IOCheck_struct check = { 0, 0 };
+   MGX_V1LATE_FORCE();
 #ifdef IMPROVED_SAVESTATES
    int i = 0;
    u8 back_framebuffer[0x40000] = { 0 };
@@ -790,6 +1139,9 @@ int Vdp1SaveState(FILE *fp)
 int Vdp1LoadState(FILE *fp, UNUSED int version, int size)
 {
    IOCheck_struct check = { 0, 0 };
+#ifdef MERCURYGX2_VDP1_LATE_READ
+   MercuryVdp1LateDrop();
+#endif
 #ifdef IMPROVED_SAVESTATES
    int i = 0;
    u8 back_framebuffer[0x40000] = { 0 };

@@ -733,6 +733,32 @@ FUNC_START(sh2_Read32)
 9:	b seta_slow_read32
 FUNC_END(sh2_Read32)
 
+#ifdef MERCURYGX2_SETA_RAM_WAITS
+/* 98: the SH-2 cache is write-through, so every store to work RAM waits for
+ * the bus (Mednafen's SH7095 bus timing: +2 cycles high work RAM, +7 low work
+ * RAM). Charged to the running context's cycles (sh_ctx, set by seta_run);
+ * r3 = the stored address. Clobbers r5, r6, r10, CR0. */
+	.extern sh_ctx
+.macro JIT_RAM_WAIT
+	lis r6, sh_ctx@ha
+	lwz r6, sh_ctx@l(r6)
+	cmplwi r6, 0
+	beq 8f
+	rlwinm r5, r3, 7, 29, 31		//(address >> 25) & 7: 3 = high work RAM
+	cmplwi r5, 3
+	li r5, 7
+	bne 7f
+	li r5, 2
+7:	lwz r10, 100(r6)				//SH2.cycles
+	add r10, r10, r5
+	stw r10, 100(r6)
+8:
+.endm
+#else
+.macro JIT_RAM_WAIT
+.endm
+#endif
+
 FUNC_START(sh2_Write8)
 	JIT_RAM_BASE 9f
 	JIT_NOT_CODE 9f
@@ -745,6 +771,7 @@ FUNC_START(sh2_Write8)
 	addi r11, r11, seta_wgen@l
 	stbx r10, r11, r9				//write generation of the unit (slave_spec.inc)
 #endif
+	JIT_RAM_WAIT
 	blr
 9:	b seta_slow_write8
 FUNC_END(sh2_Write8)
@@ -763,6 +790,7 @@ FUNC_START(sh2_Write16)
 	addi r11, r11, seta_wgen@l
 	stbx r10, r11, r9				//write generation of the unit (slave_spec.inc)
 #endif
+	JIT_RAM_WAIT
 	blr
 9:	b seta_slow_write16
 FUNC_END(sh2_Write16)
@@ -781,6 +809,7 @@ FUNC_START(sh2_Write32)
 	addi r11, r11, seta_wgen@l
 	stbx r10, r11, r9				//write generation of the unit (slave_spec.inc)
 #endif
+	JIT_RAM_WAIT
 	blr
 9:	b seta_slow_write32
 FUNC_END(sh2_Write32)
