@@ -33,15 +33,18 @@ struct Paths {
     std::string app_root;    // sd_root + "/mercurygx2"
     std::string bios_dir, covers_dir, settings_file;
     std::string usb_root;    // "usb:/" when a FAT32 USB drive is mounted (0.3.1), else empty
+    std::string usb2_root;   // "usb2:/" when a second one is (0.5.1, the other USB port), else empty
 };
 
 // 0.3.0: Update = the Settings row (the platform checks, downloads or, when
 // the download is ready, answers InstallUpdate to the frontend).
-enum class ActionType {None, Boot, Exit, Resume, QuitGame, ScreenChanged, FrameskipChanged, DownloadCovers, Update, InstallUpdate};
+// 102: ChangeDisc = disc_index (0-based) of the running playlist.
+enum class ActionType {None, Boot, Exit, Resume, QuitGame, ScreenChanged, FrameskipChanged, DownloadCovers, Update, InstallUpdate, ChangeDisc};
 struct Action {
     ActionType type=ActionType::None;
     std::string disc, bios, name;
     unsigned region=0;
+    int disc_index=-1;
 };
 
 class App {
@@ -51,7 +54,8 @@ public:
     Action update(const UiInput &in, double dt);
     void render(Canvas &c);
     bool dirty() const {return dirty_;}
-    void enter_pause(const std::string &game);
+    // 102: discs = disc count of a playlist game (0/1: no disc row), disc = the one inserted.
+    void enter_pause(const std::string &game, int discs=0, int disc=0);
     void show_error(const std::string &title, const std::string &message);
     void set_clock(int hour, int minute);
     void back_to_list();     // after a game ends
@@ -82,6 +86,7 @@ private:
     bool background_ready_=false, sky_ready_=false, dirty_=true, welcome_=false, settings_changed_=false;
     double time_=0, splash_=0, anim_=0;
     int selected_=0, focus_=0, pause_focus_=0, folder_focus_=0, folder_top_=0;
+    int pause_discs_=0, pause_disc_=0, pause_pick_=0;   // 102: pause "Disc" row
     // 0.4.1: Controls screen (button remapping), opened from Settings or the pause
     int controls_focus_=0;
     bool capturing_=false;            // waiting for the Wii U button of the focused Saturn button
@@ -96,6 +101,7 @@ private:
     // key repeat
     uint32_t repeat_button_=0;
     double repeat_time_=0;
+    bool repeating_=false;           // 0.5.1: a held direction is repeating (scroll keeps its speed)
     // touch
     bool touching_=false, touch_moved_=false, swallow_=false;
     int touch_x0_=0, touch_y0_=0, touch_last_y_=0;
@@ -116,7 +122,8 @@ private:
     bool moving_=false;                   // the carousel / grid / list is animating
     double idle_time_=0;                  // seconds without input or animation (cover reads wait for it)
     int wordmark_w_=0;                    // header wordmark width (drawn in the background)
-    CoverEntry &cover_entry(const Game &g);
+    CoverEntry &cover_entry(const Game &g, bool load=true);   // load=false: never reads the file now
+    bool fast_nav() const {return moving_ || repeating_;}
     void draw_title_face(Canvas &c, Rect r, const Game &g);
     const Image *title_face(const Game &g, int size, bool create);
 
@@ -133,10 +140,13 @@ private:
     void open_folder(const std::string &path);
     bool on_usb(const std::string &path) const;
     const std::string &root_of(const std::string &path) const;
+    std::vector<const std::string *> other_devices(const std::string &path) const;
+    const char *device_name(const std::string &root) const;
     std::string shown_path(const std::string &path) const;
     void change_setting(int row, int direction);
     void save_settings();
     void rescan();
+    float rest_scroll() const;
     Action boot(const Game &g);
     // drawing
     void draw_background(Canvas &c);

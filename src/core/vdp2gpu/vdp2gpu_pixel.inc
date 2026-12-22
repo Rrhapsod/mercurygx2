@@ -498,14 +498,16 @@ FN RotP rot_read_coef(S32 po, RotP p, S32 i) {
       a logical shift */
    S32 addr = TOI(TOU(LNI(po + R_COEFTBL)) + TOU((LNI(po + R_COEFY) + coefx + TOI(TOU(rcoefx + LNI(po + R_RCOEFY)) >> 16u)) * size));
    S32 mode = LNI(po + R_COEFMODE);
+   /* 101: CRKTE, the table in the upper half of the color RAM */
+   BOOL incram = LNI(po + R_COEFCRAM) != 0;
    if (mode <= 2) {
       S32 v;
       if (size == 2) {
-         S32 w = TOI(vram_word(addr & 0x7FFFE));
+         S32 w = TOI(incram ? cram_word(0x800 + (addr & 0x7FE)) : vram_word(addr & 0x7FFFE));
          p.msb = (w >> 15) & 1;
          v = ((w & 0x7FFF) | (((w & 0x4000) != 0) ? TOI(0xFFFFC000u) : 0)) * 64;
       } else {
-         S32 w = TOI(vram_long(addr & 0x7FFFC));
+         S32 w = TOI(incram ? ((cram_word(0x800 + (addr & 0x7FC)) << 16u) | cram_word(0x802 + (addr & 0x7FC))) : vram_long(addr & 0x7FFFC));
          p.msb = (w >> 31) & 1;
          v = (w & 0x00FFFFFF) | (((w & 0x00800000) != 0) ? TOI(0xFF800000u) : 0);
       }
@@ -514,11 +516,11 @@ FN RotP rot_read_coef(S32 po, RotP p, S32 i) {
       else p.ky = v;
    } else {
       if (size == 2) {
-         S32 w = TOI(vram_word(addr));
+         S32 w = TOI(incram ? cram_word(0x800 + (addr & 0x7FE)) : vram_word(addr));
          p.msb = (w >> 15) & 1;
          p.xp = ((w & 0x7FFF) | (((w & 0x4000) != 0) ? TOI(0xFFFFC000u) : 0)) * 16384;
       } else {
-         S32 w = TOI(vram_long(addr));
+         S32 w = TOI(incram ? ((cram_word(0x800 + (addr & 0x7FC)) << 16u) | cram_word(0x802 + (addr & 0x7FC))) : vram_long(addr));
          p.msb = (w >> 31) & 1;
          p.xp = ((w & 0x007FFFFF) | (((w & 0x00800000) != 0) ? TOI(0xFF800000u) : 0)) * 256;
       }

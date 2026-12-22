@@ -116,6 +116,11 @@ static void VgRotParam(int pb, vdp2rotationparameterfp_struct *p, fixed32 xmul, 
    VgWs(pb + R_PERPIX, p->deltaKAx != 0);
    VgWs(pb + R_SCREENOVER, p->screenover);
    VgWs(pb + R_LINESCREEN, p->linescreen);
+#ifdef MERCURYGX2_VDP2_COEF_CRAM
+   VgWs(pb + R_COEFCRAM, p->coefcram);
+#else
+   VgWs(pb + R_COEFCRAM, 0);
+#endif
 }
 /* The parameter state after the last pixel of a line, as the pixel loop would
  * leave it (each pixel reads its own coefficient when deltaKAx != 0). */

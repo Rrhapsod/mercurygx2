@@ -139,6 +139,9 @@ void FASTCALL Cs2WriteByte(SH2_struct *sh, u32 addr, u8 val)
 
 //////////////////////////////////////////////////////////////////////////////
 
+#ifdef MERCURYGX2_PROBE_PC_TRACE
+extern void mgx_probe_cs2_data(u32 val, int bytes); /* round 99: hash of the data read from the port */
+#endif
 #ifdef MERCURYGX2_CS2_WORD_DATA
 /* MercuryGX2: 16-bit reads of the sector data port (0x25818000). The SCU's
  * A-bus DMA reads the port as two words per long (scu.c do_writes_a_to_cpu,
@@ -164,6 +167,9 @@ static u16 Cs2ReadDataWord(void)
       return 0;
     }
     val = (u16)((block->data[Cs2Area->datatransoffset] << 8) | block->data[Cs2Area->datatransoffset + 1]);
+#ifdef MERCURYGX2_PROBE_PC_TRACE
+    mgx_probe_cs2_data(val, 2);
+#endif
 
     Cs2Area->cdwnum += 2;
     Cs2Area->datatransoffset += 2;
@@ -453,6 +459,9 @@ u32 FASTCALL Cs2ReadLong(SH2_struct *sh, u32 addr) {
                         val = *((const u32 *) ptr);
 #else
                         val = BSWAP32(*((const u32 *) ptr));
+#endif
+#ifdef MERCURYGX2_PROBE_PC_TRACE
+                        mgx_probe_cs2_data(val, 4);
 #endif
 
                         // increment datatransoffset/cdwnum
@@ -1253,8 +1262,24 @@ extern void mgx_probe_cs2(int after, u16 hirq, u16 cr1, u16 cr2, u16 cr3, u16 cr
 #include <stdio.h>
 extern unsigned long long mercury_saturn_frames(void);
 #endif
+#ifdef MERCURYGX2_RESET_TRACE
+/* 109 (diagnostic, RESET_TRACE): the last CD commands with their answers
+ * (Get Status only when the status byte changes), for the log when the
+ * master enters the BIOS reset code (seta_core.c). Read only. */
+static u16 mgx_cs2_ring[32][9];
+static unsigned mgx_cs2_pos;
+static u16 mgx_cs2_last_status = 0xFFFF;
+unsigned mgx_cs2_trace(u16 out[32][9]) {
+   unsigned k, n = mgx_cs2_pos < 32 ? mgx_cs2_pos : 32;
+   for (k = 0; k < n; k++) memcpy(out[k], mgx_cs2_ring[(mgx_cs2_pos - n + k) % 32], sizeof(out[k]));
+   return n;
+}
+#endif
 void Cs2Execute(void) {
   u16 instruction = Cs2Area->reg.CR1 >> 8;
+#ifdef MERCURYGX2_RESET_TRACE
+  const u16 mgx_in[4] = { Cs2Area->reg.CR1, Cs2Area->reg.CR2, Cs2Area->reg.CR3, Cs2Area->reg.CR4 };
+#endif
 #ifdef MERCURYGX2_SCSP_KEYLOG
   if (instruction != 0) { static int on = -1; if (on < 0) on = getenv("MGX_CDCMD_LOG") != NULL;
      if (on) fprintf(stderr, "CDCMD f=%llu %04x %04x %04x %04x\n", mercury_saturn_frames(), Cs2Area->reg.CR1, Cs2Area->reg.CR2, Cs2Area->reg.CR3, Cs2Area->reg.CR4); }
@@ -1555,6 +1580,18 @@ void Cs2Execute(void) {
       CDLOG("cs2\t: Command %02x not implemented\n", instruction);
       break;
   }
+#ifdef MERCURYGX2_SCSP_KEYLOG
+  { static int on = -1; if (on < 0) on = getenv("MGX_CDCMD_LOG") != NULL && atoi(getenv("MGX_CDCMD_LOG")) > 1; /* round 105: =2 also logs the answers */
+    if (on) fprintf(stderr, "CDRET f=%llu %04x %04x %04x %04x hirq=%04x\n", mercury_saturn_frames(), Cs2Area->reg.CR1, Cs2Area->reg.CR2, Cs2Area->reg.CR3, Cs2Area->reg.CR4, Cs2Area->reg.HIRQ); }
+#endif
+#ifdef MERCURYGX2_RESET_TRACE
+  if (instruction != 0 || (Cs2Area->reg.CR1 >> 8) != mgx_cs2_last_status) {
+     u16 *e = mgx_cs2_ring[mgx_cs2_pos++ % 32];
+     if (instruction == 0) mgx_cs2_last_status = Cs2Area->reg.CR1 >> 8;
+     e[0] = mgx_in[0]; e[1] = mgx_in[1]; e[2] = mgx_in[2]; e[3] = mgx_in[3];
+     e[4] = Cs2Area->reg.CR1; e[5] = Cs2Area->reg.CR2; e[6] = Cs2Area->reg.CR3; e[7] = Cs2Area->reg.CR4; e[8] = Cs2Area->reg.HIRQ;
+  }
+#endif
 #ifdef MERCURYGX2_PROBE_PC_TRACE
   mgx_probe_cs2(1, Cs2Area->reg.HIRQ, Cs2Area->reg.CR1, Cs2Area->reg.CR2, Cs2Area->reg.CR3, Cs2Area->reg.CR4);
 #endif
@@ -1648,6 +1685,55 @@ void Cs2GetSessionInfo(void) {
  * CD Block command <a href="http://wiki.yabause.org/index.php5?title=CDCommands#Initialize_CD_System.280x04.29">Initialize CD System</a>
  * \bug Not fully reseting CD Block. Need to verify what all is reset with LLE code
  */
+#ifdef MERCURYGX2_CS2_SOFT_RESET
+/* MercuryGX2 0.5.1 (round 105): Initialize CD System bit 0, "reset CD block
+ * software", as Mednafen's SWReset (ss/cdb.c): sector sizes 2048, no CD
+ * device connection, data transfer stopped, every filter back to its default
+ * (conditions cleared, true output = its own partition, false output none),
+ * every partition and buffer emptied. Yabause left the bit unhandled, so a
+ * filter range set before the reset kept discarding sectors: X-Men vs.
+ * Street Fighter, Vampire Savior and X-Men: Children of the Atom set filter 0
+ * to a FAD range, reset, then read one sector at FAD 0xA6 outside it; with no
+ * sector stored they retried and returned to the BIOS (or crashed). */
+static void Cs2SoftReset(void) {
+  u32 i, i2;
+  Cs2Area->getsectsize = Cs2Area->putsectsize = 2048;
+  Cs2Area->outconcddev = NULL;
+  Cs2Area->outconcddevnum = 0xFF;
+  Cs2Area->infotranstype = -1;
+  Cs2Area->datatranstype = CDB_DATATRANSTYPE_INVALID;
+  Cs2Area->transfercount = 0;
+  Cs2Area->cdwnum = 0;
+  for (i = 0; i < MAX_SELECTORS; i++)
+  {
+     Cs2Area->filter[i].FAD = 0;
+     Cs2Area->filter[i].range = 0xFFFFFFFF;
+     Cs2Area->filter[i].mode = 0;
+     Cs2Area->filter[i].chan = 0;
+     Cs2Area->filter[i].smmask = 0;
+     Cs2Area->filter[i].cimask = 0;
+     Cs2Area->filter[i].fid = 0;
+     Cs2Area->filter[i].smval = 0;
+     Cs2Area->filter[i].cival = 0;
+     Cs2Area->filter[i].condtrue = (u8)i;
+     Cs2Area->filter[i].condfalse = 0xFF;
+     Cs2Area->partition[i].size = -1;
+     Cs2Area->partition[i].numblocks = 0;
+     for (i2 = 0; i2 < MAX_BLOCKS; i2++)
+     {
+        Cs2Area->partition[i].block[i2] = NULL;
+        Cs2Area->partition[i].blocknum[i2] = 0xFF;
+     }
+  }
+  for (i = 0; i < MAX_BLOCKS; i++)
+     Cs2Area->block[i].size = -1;
+  Cs2Area->blockfreespace = 200;
+  Cs2Area->isbufferfull = 0;
+  Cs2Area->isonesectorstored = 0;
+  Cs2Area->lastbuffer = 0xFF;
+}
+#endif
+
 void Cs2InitializeCDSystem(void) {
   u16 val = 0;
   u8 initflag = Cs2Area->reg.CR1 & 0xFF;
@@ -1661,6 +1747,9 @@ void Cs2InitializeCDSystem(void) {
   if (initflag & 0x1)
   {
      // Reset CD block software
+#ifdef MERCURYGX2_CS2_SOFT_RESET
+     Cs2SoftReset();
+#endif
   }
 
   if (initflag & 0x2)
@@ -1693,6 +1782,10 @@ void Cs2InitializeCDSystem(void) {
 
   doCDReport(Cs2Area->status);
   Cs2Area->reg.HIRQ = val | CDB_HIRQ_CMOK | CDB_HIRQ_ESEL;
+#ifdef MERCURYGX2_CS2_SOFT_RESET
+  if (initflag & 0x1) /* Mednafen: the reset ends with these set */
+     Cs2Area->reg.HIRQ |= CDB_HIRQ_MPED | CDB_HIRQ_EFLS | CDB_HIRQ_ECPY | CDB_HIRQ_EHST;
+#endif
 }
 
 //////////////////////////////////////////////////////////////////////////////

@@ -65,7 +65,18 @@ static OSTime window_start;static u32 window_frames,rate_windows;
  * written to the ring unchanged and only the AX resampling ratio moves, by at
  * most 0.5%, to keep the ring at DIRECT_TARGET (dynamic rate control). When
  * the ring runs low (the emulation fell behind) the stretch takes over again. */
-enum { DIRECT_TARGET=2205, DIRECT_LOW=441, DIRECT_MAX=4096 };
+/* 102 (SOUND_DIRECT_DEEP): physical 94, Clockwork Knight 2 at 60 fps had 6
+ * underruns and 3 falls back to the stretch in its stages, at single frames
+ * of 35-50 ms (one emulated frame late plus the next one's gap): the 50 ms
+ * cushion was used up. 80 ms (3528 samples) rides over them; the writer still
+ * stays below RING-GUARD (5120+735 < 6144). Latency +30 ms. */
+#ifndef SOUND_DIRECT_TARGET
+#define SOUND_DIRECT_TARGET 2205
+#endif
+#ifndef SOUND_DIRECT_MAX
+#define SOUND_DIRECT_MAX 4096
+#endif
+enum { DIRECT_TARGET=SOUND_DIRECT_TARGET, DIRECT_LOW=441, DIRECT_MAX=SOUND_DIRECT_MAX };
 static int direct;
 static double rate_slow=44100.0;
 static OSTime good_since;
@@ -132,6 +143,16 @@ static void set_src(float factor) {
    for(c=0;c<2;++c) {AXVoiceBegin(voice[c]);AXSetVoiceSrcRatio(voice[c],base_ratio*factor);AXVoiceEnd(voice[c]);}
 }
 #endif
+/* The stream starts again START samples ahead of the voice position `play`,
+ * over a silent ring (stretch and rate control from scratch). */
+static void restart_stream(u32 play) {
+   write_pos=(play+START)&MASK;zeroed_end=(play+START+GUARD)&MASK;
+   mgx_stretch_reset(&stretch);rate_est=44100.0;fifo_avg=FIFO_TARGET;tempo_now=1.0;window_start=0;window_frames=0;rate_windows=0;
+#ifdef MERCURYGX2_SOUND_DIRECT
+   if(direct)++stats.direct_exits;
+   direct=0;stats.direct=0;rate_slow=44100.0;good_since=0;direct_since_adjust=0;src_smooth=1.f;set_src(1.f);
+#endif
+}
 /* (Re)start both voices at sample 0 of a zeroed ring, in one AX frame. */
 static void start_voices(void) {
    unsigned c;
@@ -146,12 +167,7 @@ static void start_voices(void) {
       AXSetVoiceState(voice[c],AX_VOICE_STATE_PLAYING);
    }
    for(c=0;c<2;++c)AXVoiceEnd(voice[c]);
-   write_pos=START;zeroed_end=(START+GUARD)&MASK;stopped=0;
-   mgx_stretch_reset(&stretch);rate_est=44100.0;fifo_avg=FIFO_TARGET;tempo_now=1.0;window_start=0;window_frames=0;rate_windows=0;
-#ifdef MERCURYGX2_SOUND_DIRECT
-   if(direct)++stats.direct_exits;
-   direct=0;stats.direct=0;rate_slow=44100.0;good_since=0;direct_since_adjust=0;src_smooth=1.f;set_src(1.f);
-#endif
+   stopped=0;restart_stream(0);
 }
 static void stop_voices(void) {
    unsigned c;
@@ -342,11 +358,19 @@ void mgx_sound_route(int device) {
       AXVoiceEnd(voice[c]);
    }
 }
+/* 0.5.1: a menu pause keeps the voices playing over a silent ring instead of
+ * stopping them. Physical 91 (Mortal Kombat): after some resumes the
+ * restarted voices reported running but stayed at sample 0 (SOUND STALL
+ * level 1, play=0 running=1); a stop and start again did not help, new
+ * voices did. Not changing the voice state avoids that. The ring is zeroed
+ * whole, so nothing old loops during the pause; the resume writes ahead of
+ * the voice. HOME (ProcUI release) still stops and restarts the voices. */
 void mgx_sound_pause(int pause) {
    paused=pause!=0;
    if(!ready)return;
-   if(paused && !stopped)stop_voices();
-   else if(!paused && stopped)start_voices();
+   if(stopped) {if(!paused)start_voices();return;}
+   if(paused) {memset(ring[0],0,RING*2);memset(ring[1],0,RING*2);store_ring();}
+   else restart_stream(play_pos());
 }
 static void SNDWiiUMuteAudio(void) {muted=1;if(ready)apply_volume();}
 static void SNDWiiUUnMuteAudio(void) {muted=0;if(ready)apply_volume();}

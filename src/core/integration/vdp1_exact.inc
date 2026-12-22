@@ -24,6 +24,9 @@ static const int mgx_vdp1_exact_fast = 0; /* stores must go through MGX_STORE16 
 int mgx_vdp1_exact_fast = 1; /* 0: every pixel through getpixel/putpixel (tests) */
 #endif
 
+#ifdef MERCURYGX2_VDP1_MID
+int mgx_vdp1_mid = -1; /* tests: MGX_VDP1_MID=0 putpixel as before, 1 mid plot with getpixel, else mid plot + fast texel decode */
+#endif
 typedef struct { int t, tinc, error, error_inc, error_adj; } MgxVTex;
 
 static INLINE void mgx_vtex_setup(MgxVTex *s, unsigned length, int tstart, int tend, int sf, int tfudge)
@@ -108,6 +111,7 @@ typedef struct {
     * color calculation): texels decoded and stored here, with the same
     * results as getpixel + putpixel. */
    int enc, spd, ec, bank;
+   int ffetch;                   /* 112: mid path decodes texels as the fast path */
    u32 src, rowbytes, rowaddr;
    u16 *fb16; int fbwords;
 } MgxQuad;
@@ -179,6 +183,57 @@ static INLINE int mgx_fast_fetch(MgxQuad *q, int t)
    return 0;
 }
 
+#ifdef MERCURYGX2_VDP1_MID
+/* 112: getpixel for a textured line (color modes 0-6), decoded as
+ * mgx_fast_fetch, with getpixel's side effects on the lane: currentPixel
+ * gets the texel value as getpixel computes it (the end code itself on an
+ * end code, which leaves currentPixelIsVisible alone), currentPixelIsVisible
+ * the mode's mask. A later command in color mode 7 reads them. A texel is
+ * transparent when nothing can be drawn: !SPD and value 0 (then
+ * value & mask is 0 too, and the MSB-on path needs a nonzero value). */
+static INLINE int mgx_mid_fetch(MgxQuad *q, int t)
+{
+   MGX_LANE_DECL(q->regs);
+   int dot, cp;
+   switch(q->enc) {
+   case 0:
+   case 1:
+      dot = T1ReadByte(q->ram, (q->rowaddr + ((u32)t >> 1)) & 0x7FFFF);
+      dot = (t & 1) ? (dot & 0xF) : (dot >> 4);
+      if(q->ec && dot == 0xF) { currentPixel = 0xF; q->transparent = 1; return --q->ec_count <= 0; }
+      cp = dot;
+      if(!(dot == 0 && !q->spd))
+         cp = q->enc == 0 ? ((q->bank & 0xfff0) | dot) : (int)T1ReadWord(q->ram, ((u32)dot * 2 + ((u32)q->bank << 3)) & 0x7FFFF);
+      break;
+   case 2:
+      dot = T1ReadByte(q->ram, (q->rowaddr + (u32)t) & 0x7FFFF) & 0x3F;
+      if(q->ec && dot == 63) dot = 0;
+      cp = dot;
+      if(!(dot == 0 && !q->spd)) cp = (q->bank & 0xffc0) | dot;
+      break;
+   case 3:
+      dot = T1ReadByte(q->ram, (q->rowaddr + (u32)t) & 0x7FFFF) & 0x7F;
+      cp = dot;
+      if(!(dot == 0 && !q->spd)) cp = (q->bank & 0xff80) | dot;
+      break;
+   case 4:
+      dot = T1ReadByte(q->ram, (q->rowaddr + (u32)t) & 0x7FFFF);
+      if(q->ec && dot == 0xFF) { currentPixel = 0xFF; q->transparent = 1; return --q->ec_count <= 0; }
+      cp = dot;
+      if(!(dot == 0 && !q->spd)) cp = (q->bank & 0xff00) | dot;
+      break;
+   default: /* 5, 6 */
+      cp = T1ReadWord(q->ram, (q->rowaddr + 2 * (u32)t) & 0x7FFFF);
+      if(q->ec && cp == 0x7fff) { currentPixel = 0x7fff; q->transparent = 1; return --q->ec_count <= 0; }
+      if(!(cp & 0x8000) && !q->spd) cp = 0;
+      break;
+   }
+   currentPixel = cp; currentPixelIsVisible = q->vis;
+   q->pix = cp; q->transparent = !q->spd && cp == 0;
+   return 0;
+}
+#endif
+
 static INLINE void mgx_fast_plot(MgxQuad *q, int x, int y)
 {
    MGX_LANE_DECL(q->regs);
@@ -188,9 +243,146 @@ static INLINE void mgx_fast_plot(MgxQuad *q, int x, int y)
    if(idx < q->fbwords) q->fb16[idx] = (u16)q->pix;
 }
 
+#ifdef MERCURYGX2_VDP1_MODE_LOG
+/* test only (round 112): line pixels per command mode, printed at exit */
+#include <stdio.h>
+#include <stdlib.h>
+static unsigned mgx_mode_key;
+static struct { unsigned key; unsigned long long quads, lines, pixels; } mgx_mode_tab[512];
+static unsigned long long mgx_mode_total;
+static int mgx_mode_cmp(const void *a, const void *b)
+{ const unsigned long long x = ((const unsigned long long *)a)[3], y = ((const unsigned long long *)b)[3]; return x < y ? 1 : x > y ? -1 : 0; }
+static void mgx_mode_dump(void)
+{
+   unsigned i;
+   qsort(mgx_mode_tab, 512, sizeof(mgx_mode_tab[0]), mgx_mode_cmp);
+   fprintf(stderr, "VDP1 MODE total_pixels=%llu\n", mgx_mode_total);
+   for(i = 0; i < 24 && mgx_mode_tab[i].pixels; ++i)
+      fprintf(stderr, "VDP1 MODE pmod=%04x fast=%u tex=%u gour=%u il=%u px=%u quads=%llu lines=%llu pixels=%llu pct=%.1f\n",
+         mgx_mode_tab[i].key & 0xFFFF, (mgx_mode_tab[i].key >> 16) & 1, (mgx_mode_tab[i].key >> 17) & 1, (mgx_mode_tab[i].key >> 18) & 1,
+         (mgx_mode_tab[i].key >> 19) & 3, (mgx_mode_tab[i].key >> 21) & 3,
+         mgx_mode_tab[i].quads, mgx_mode_tab[i].lines, mgx_mode_tab[i].pixels, 100.0 * mgx_mode_tab[i].pixels / (mgx_mode_total ? mgx_mode_total : 1));
+}
+static unsigned mgx_mode_slot(unsigned key)
+{
+   static int reg; unsigned h = (key * 2654435761u) >> 23, n;
+   if(!reg) { reg = 1; atexit(mgx_mode_dump); }
+   for(n = 0; n < 512; ++n, h = (h + 1) & 511)
+      if(mgx_mode_tab[h].key == key || !mgx_mode_tab[h].quads) { mgx_mode_tab[h].key = key; return h; }
+   return 0;
+}
+static int mgx_mode_on(void) { extern unsigned long long mercury_saturn_frames(void); static int f = -1; if(f < 0) { const char *e = getenv("MGX_MODE_FROM"); f = e ? atoi(e) : 0; } return mercury_saturn_frames() >= (unsigned long long)f; }
+#endif
+#ifdef MERCURYGX2_VDP1_MID
+/* 112: putpixel for the 16-bit framebuffer with the command's constants
+ * taken once per line, the Gouraud color in locals (the caller's
+ * COLOR_PARAMS) and the same tests in the same order: DIL field, row
+ * (interlace halves it), lane rows, framebuffer bound, mesh, IsClipped
+ * (user window inside/outside, then the system window), MSB on, SPD /
+ * visibility, then the color calculation of CMDPMOD bits 0-2. The lane's
+ * currentPixel/currentPixelIsVisible get what putpixel leaves there. */
+typedef struct {
+   u16 *fb; int width, r0, r1, il2, dil, mode, mesh, spd, msb, uce, ucout, chrome;
+   int ux1, ux2, uy1, uy2, sx2, sy2;
+} MgxMid;
+static INLINE void mgx_mid_setup(MgxMid *m, const MgxQuad *q)
+{
+   MGX_LANE_DECL(q->regs);
+   const u16 pm = q->cmd->CMDPMOD;
+   const Vdp1 *r = q->regs;
+   m->fb = (u16 *)q->fb; m->width = vdp1width;
+#ifdef MERCURYGX2_VDP1_LANES
+   m->r0 = mgx_lane->row0; m->r1 = mgx_lane->row1;
+#else
+   m->r0 = 0; m->r1 = 1 << 30;
+#endif
+   m->il2 = vdp1interlace == 2; m->dil = (r->FBCR >> 2) & 1;
+   m->mode = pm & 7; m->mesh = (pm & 0x0100) != 0; m->spd = (pm & 0x40) != 0; m->msb = (pm & 0x8000) != 0;
+   m->uce = (pm & 0x0400) != 0; m->ucout = ((pm >> 9) & 3) == 3;
+   m->chrome = (((pm >> 3) & 7) != 5) && (((pm >> 3) & 7) != 1);
+   m->ux1 = r->userclipX1; m->ux2 = r->userclipX2; m->uy1 = r->userclipY1; m->uy2 = r->userclipY2;
+   m->sx2 = r->systemclipX2; m->sy2 = r->systemclipY2;
+}
+#define MGX_MID_COLOR(r,g,b) (((r)&0x1F)|(((g)&0x1F)<<5)|(((b)&0x1F)<<10) |0x8000 )
+/* The Gouraud color as putpixel converts it, (int) of each double of
+ * leftColumnColor, kept per channel and converted again only when the
+ * double leaves the range that truncates to the kept value (on the PPC each
+ * conversion goes through memory: fctiwz, stfiwx, lwz). Along a line the
+ * double only moves by adding the same step, so only one end is tested:
+ * upward the range of i >= 0 ends at i + 1 (reached), that of i < 0 at i
+ * (passed); downward, symmetrically. */
+typedef struct { double b; int i, dir, strict; } MgxGi;
+static INLINE void mgx_gi_bound(MgxGi *g)
+{
+   if(g->dir > 0) { if(g->i >= 0) { g->b = g->i + 1.0; g->strict = 0; } else { g->b = (double)g->i; g->strict = 1; } }
+   else if(g->dir < 0) { if(g->i <= 0) { g->b = g->i - 1.0; g->strict = 0; } else { g->b = (double)g->i; g->strict = 1; } }
+}
+static INLINE void mgx_gi_init(MgxGi *g, double x, double step)
+{
+   g->i = (int)x; g->dir = step > 0 ? 1 : step < 0 ? -1 : 0; g->b = 0; g->strict = 0;
+   mgx_gi_bound(g);
+}
+static INLINE __attribute__((always_inline)) void mgx_gi_step(MgxGi *g, double x)
+{
+   const int out = g->dir > 0 ? (g->strict ? x > g->b : x >= g->b) : g->dir < 0 ? (g->strict ? x < g->b : x <= g->b) : 0;
+   if(out) { g->i = (int)x; mgx_gi_bound(g); }
+}
+static INLINE __attribute__((always_inline)) void mgx_mid_plot(const MgxMid *m, MgxQuad *q, int x, int y, const MgxGi *gi)
+{
+   MGX_LANE_DECL(q->regs);
+   int cp = q->pix, row, idx;
+   u16 *ip;
+   currentPixel = cp; currentPixelIsVisible = q->vis; /* as mgx_quad_plot, before putpixel's tests */
+   if(m->il2 && (m->dil ? !(y & 1) : (y & 1))) return;   /* CheckDil */
+   row = m->il2 ? y >> 1 : y;                           /* y >= 0 (11-bit) */
+   if(row < m->r0 || row >= m->r1) return;
+   idx = row * m->width + x;
+   if(idx >= 0x20000) return;
+   if(m->mesh && ((x ^ row) & 1)) return;
+   if(m->uce) {
+      int uc = !(x >= m->ux1 && x <= m->ux2 && y >= m->uy1 && y <= m->uy2);
+      if(m->ucout) uc = !uc;
+      if(uc) return;
+   }
+   if(!(x >= 0 && x <= m->sx2 && y >= 0 && y <= m->sy2)) return;
+   ip = m->fb + idx;
+   if(m->msb && cp) { *ip |= 0x8000; return; }
+   if(!(m->spd || (cp & q->vis))) return;
+   switch(m->mode) {
+   default:
+   case 0: if(!((cp == 0) && !m->spd)) *ip = (u16)cp; break;
+   case 1: if(*ip & 0x8000) *ip = (u16)(alphablend16(*ip, 0, 1 << 7) | 0x8000); break;
+   case 2: *ip = (u16)(((cp & ~0x8421) >> 1) | 0x8000); break;
+   case 3: if(*ip & 0x8000) *ip = (u16)(alphablend16(*ip, (u32)cp, 1 << 7) | 0x8000); else *ip = (u16)cp; break;
+   case 4:
+      if(m->chrome && gi[1].i == 16 && gi[2].i == 16) {
+         /* (int)(r - 16): r - 16 is exact, and below 16 both it and
+            (int)r - 16 clamp to 0 */
+         int c = gi[0].i - 0x10;
+         if(c < 0) c = 0;
+         cp = cp + c; currentPixel = cp;
+         *ip = (u16)cp;
+         break;
+      }
+      *ip = (u16)MGX_MID_COLOR(gouraudAdjust(cp & 0x001F, gi[0].i), gouraudAdjust((cp & 0x03e0) >> 5, gi[1].i),
+                               gouraudAdjust((cp & 0x7c00) >> 10, gi[2].i));
+      break;
+   case 5: case 6: case 7:
+      *ip = (u16)(alphablend16(MGX_MID_COLOR(gi[0].i, gi[1].i, gi[2].i), (u32)cp, 1 << 7) | 0x8000);
+      break;
+   }
+}
+#endif
 /* One line, Mednafen VDP1_SetupDrawLine + DrawLine with AA=1. */
+#ifdef MERCURYGX2_VDP1_MID
+#define MGX_FFETCH(mid) ((mid) && q->ffetch)
+#define MGX_MID_FETCH(q, t) mgx_mid_fetch(q, t)
+#else
+#define MGX_FFETCH(mid) 0
+#define MGX_MID_FETCH(q, t) 0
+#endif
 static INLINE __attribute__((always_inline)) void mgx_quad_line_t(MgxQuad *q, int x0, int y0, int x1, int y1, int t0, int t1,
-                          const COLOR_PARAMS *c0, const COLOR_PARAMS *c1, const int fast)
+                          const COLOR_PARAMS *c0, const COLOR_PARAMS *c1, const int fast, const int mid, COLOR_PARAMS *lcp)
 {
    MGX_LANE_DECL(q->regs);
    const u16 mode = q->cmd->CMDPMOD;
@@ -239,6 +431,9 @@ static INLINE __attribute__((always_inline)) void mgx_quad_line_t(MgxQuad *q, in
          ((yb + 1) / vdp1interlace < mgx_lane->row0 || (ya - 1) / vdp1interlace >= mgx_lane->row1)) return;
    }
 #endif
+#ifdef MERCURYGX2_VDP1_MODE_LOG
+   if(mgx_mode_on()) { const unsigned k = mgx_mode_slot(mgx_mode_key); mgx_mode_tab[k].lines++; mgx_mode_tab[k].pixels += (unsigned)len + 1; mgx_mode_total += (unsigned)len + 1; }
+#endif
    const int xi = dx >= 0 ? 1 : -1, yi = dy >= 0 ? 1 : -1;
    MgxVTex tex;
    if(q->textured) {
@@ -248,6 +443,7 @@ static INLINE __attribute__((always_inline)) void mgx_quad_line_t(MgxQuad *q, in
          mgx_vtex_setup(&tex, (unsigned)len + 1, t0 >> 1, t1 >> 1, 2, q->hss_eos);
       } else mgx_vtex_setup(&tex, (unsigned)len + 1, t0, t1, 1, 0);
       if(fast) (void)mgx_fast_fetch(q, tex.t);
+      else if(MGX_FFETCH(mid)) (void)MGX_MID_FETCH(q, tex.t);
       else (void)mgx_quad_fetch(q, tex.t);
    } else {
       /* Solid primitive: one fetch gives the color for the whole line. */
@@ -276,12 +472,25 @@ static INLINE __attribute__((always_inline)) void mgx_quad_line_t(MgxQuad *q, in
    const int err_cmp = 1;
    double gr = 0, gg = 0, gb = 0;
    if(q->gouraud) {
-      leftColumnColor = *c0;
+      *lcp = *c0;
       gr = interpolate(c0->r, c1->r, len + 1);
       gg = interpolate(c0->g, c1->g, len + 1);
       gb = interpolate(c0->b, c1->b, len + 1);
    }
    int drawn_ac = 1;
+#ifdef MERCURYGX2_VDP1_MID
+   MgxMid mm;
+   MgxGi gi[3];
+   if(mid) {
+      mgx_mid_setup(&mm, q);
+      mgx_gi_init(&gi[0], lcp->r, gr); mgx_gi_init(&gi[1], lcp->g, gg); mgx_gi_init(&gi[2], lcp->b, gb);
+   }
+#define MGX_MID_PLOT(x, y) do { if(mid) { if(!q->transparent) mgx_mid_plot(&mm, q, x, y, gi); } else mgx_quad_plot(q, x, y); } while(0)
+#define MGX_MID_GSTEP() do { if(mid) { mgx_gi_step(&gi[0], lcp->r); mgx_gi_step(&gi[1], lcp->g); mgx_gi_step(&gi[2], lcp->b); } } while(0)
+#else
+#define MGX_MID_PLOT(x, y) mgx_quad_plot(q, x, y)
+#define MGX_MID_GSTEP() ((void)0)
+#endif
    /* Mednafen keeps the line position in 11 bits per axis (xy & 0x07FF07FF):
     * plotted coordinates wrap, and the line ends when the wrapped position
     * equals the wrapped end point. The difference is 13-bit sign-extended,
@@ -291,13 +500,14 @@ static INLINE __attribute__((always_inline)) void mgx_quad_line_t(MgxQuad *q, in
       const int out_ = wx_ < q->cx0 || wx_ > q->cx1 || wy_ < q->cy0 || wy_ > q->cy1; \
       if(out_ && !drawn_ac) return; \
       drawn_ac &= out_; \
-      if(fast) mgx_fast_plot(q, wx_, wy_); else mgx_quad_plot(q, wx_, wy_); \
+      if(fast) mgx_fast_plot(q, wx_, wy_); \
+      else MGX_MID_PLOT(wx_, wy_); \
    } while(0)
    for(;;) {
       if(q->textured) {
          while(tex.error >= 0) {
             tex.t += tex.tinc; tex.error -= tex.error_adj;
-            if((fast ? mgx_fast_fetch(q, tex.t) : mgx_quad_fetch(q, tex.t)) && !q->ecd) return;
+            if((fast ? mgx_fast_fetch(q, tex.t) : MGX_FFETCH(mid) ? MGX_MID_FETCH(q, tex.t) : mgx_quad_fetch(q, tex.t)) && !q->ecd) return;
          }
          tex.error += tex.error_inc;
       }
@@ -308,11 +518,13 @@ static INLINE __attribute__((always_inline)) void mgx_quad_line_t(MgxQuad *q, in
          MGX_QPIX(x + aax, y + aay);
          x += nx; y += ny;
       }
-      if(q->gouraud) { leftColumnColor.r += gr; leftColumnColor.g += gg; leftColumnColor.b += gb; }
+      if(q->gouraud) { lcp->r += gr; lcp->g += gg; lcp->b += gb; MGX_MID_GSTEP(); }
       MGX_QPIX(x, y);
       if(!((x - x1) & 0x7FF) && !((y - y1) & 0x7FF)) break;
    }
 #undef MGX_QPIX
+#undef MGX_MID_PLOT
+#undef MGX_MID_GSTEP
 }
 
 /* Horizontal line on the fast path: no AA pixel (the minor axis never
@@ -419,7 +631,17 @@ static INLINE __attribute__((always_inline)) void mgx_hline_fast_t(MgxQuad *q, i
 
 static void mgx_quad_line(MgxQuad *q, int x0, int y0, int x1, int y1, int t0, int t1,
                           const COLOR_PARAMS *c0, const COLOR_PARAMS *c1)
-{ mgx_quad_line_t(q, x0, y0, x1, y1, t0, t1, c0, c1, 0); }
+{ MGX_LANE_DECL(q->regs); mgx_quad_line_t(q, x0, y0, x1, y1, t0, t1, c0, c1, 0, 0, &leftColumnColor); }
+#ifdef MERCURYGX2_VDP1_MID
+static void mgx_quad_line_mid(MgxQuad *q, int x0, int y0, int x1, int y1, int t0, int t1,
+                              const COLOR_PARAMS *c0, const COLOR_PARAMS *c1)
+{
+   MGX_LANE_DECL(q->regs);
+   COLOR_PARAMS lc = leftColumnColor;
+   mgx_quad_line_t(q, x0, y0, x1, y1, t0, t1, c0, c1, 0, 1, &lc);
+   leftColumnColor = lc;
+}
+#endif
 static void mgx_quad_line_fast(MgxQuad *q, int x0, int y0, int x1, int y1, int t0, int t1)
 {
    if(y0 == y1 && mgx_vdp1_exact_fast < 2) {
@@ -432,7 +654,7 @@ static void mgx_quad_line_fast(MgxQuad *q, int x0, int y0, int x1, int y1, int t
       default: mgx_hline_fast_t(q, x0, y0, x1, t0, t1, 5); return;
       }
    }
-   mgx_quad_line_t(q, x0, y0, x1, y1, t0, t1, NULL, NULL, 1);
+   {  MGX_LANE_DECL(q->regs); mgx_quad_line_t(q, x0, y0, x1, y1, t0, t1, NULL, NULL, 1, 0, &leftColumnColor); }
 }
 
 /* A=(ax,ay) B C D clockwise from the top left, as in the command table. */
@@ -478,6 +700,20 @@ static void mgx_exact_quad(int ax, int ay, int bx, int by, int cx, int cy, int d
               vdp1pixelsize == 2 && vdp1interlace == 1 && q.cx0 == 0 && q.cy0 == 0 &&
               q.cx1 >= 0 && q.cy1 >= 0;
 
+#ifdef MERCURYGX2_VDP1_MODE_LOG
+   mgx_mode_key = (cmd->CMDPMOD & 0xFFFF) | ((unsigned)fast << 16) | ((unsigned)q.textured << 17) | ((unsigned)q.gouraud << 18) | ((unsigned)(vdp1interlace & 3) << 19) | ((unsigned)(vdp1pixelsize & 3) << 21);
+   if(mgx_mode_on()) mgx_mode_tab[mgx_mode_slot(mgx_mode_key)].quads++;
+#endif
+#ifdef MERCURYGX2_VDP1_MID
+   /* 112: the 16-bit framebuffer without the fast path's limits */
+   if(mgx_vdp1_mid < 0) { const char *e = getenv("MGX_VDP1_MID"); mgx_vdp1_mid = (e && (e[0] == '0' || e[0] == '1')) ? e[0] - '0' : 2; }
+   const int mid = !fast && vdp1pixelsize == 2 && mgx_vdp1_mid;
+   /* textured, not the undefined color mode 7: getpixel's decode as in
+      mgx_fast_fetch (transparent texels draw nothing in any mode), with
+      the encoding's visibility mask */
+   q.ffetch = mid && mgx_vdp1_mid == 2 && q.textured && cm != 7;
+   if(q.ffetch) { static const int vis[7] = {0xf, 0xffff, 0x3f, 0x7f, 0xff, 0xffff, 0xffff}; q.vis = vis[cm]; }
+#endif
    int dmax = abs(mgx_sx13(dx_ - ax));
    { const int v = abs(mgx_sx13(dy_ - ay)); if(v > dmax) dmax = v; }
    { const int v = abs(mgx_sx13(cx - bx)); if(v > dmax) dmax = v; }
@@ -521,10 +757,17 @@ static void mgx_exact_quad(int ax, int ay, int bx, int by, int cx, int cy, int d
          c0.r = ga.r + (gd.r - ga.r) * f; c0.g = ga.g + (gd.g - ga.g) * f; c0.b = ga.b + (gd.b - ga.b) * f;
          c1.r = gbc.r + (gc.r - gbc.r) * f; c1.g = gbc.g + (gc.g - gbc.g) * f; c1.b = gbc.b + (gc.b - gbc.b) * f;
       }
+#ifdef MERCURYGX2_VDP1_MID
+      if(q.ffetch) q.rowaddr = q.src + (u32)v * q.rowbytes;
+#endif
       if(fast) {
          q.rowaddr = q.src + (u32)v * q.rowbytes;
          mgx_quad_line_fast(&q, e0.x, e0.y, e1.x, e1.y, tl, tr);
-      } else mgx_quad_line(&q, e0.x, e0.y, e1.x, e1.y, tl, tr, &c0, &c1);
+      }
+#ifdef MERCURYGX2_VDP1_MID
+      else if(mid) mgx_quad_line_mid(&q, e0.x, e0.y, e1.x, e1.y, tl, tr, &c0, &c1);
+#endif
+      else mgx_quad_line(&q, e0.x, e0.y, e1.x, e1.y, tl, tr, &c0, &c1);
       mgx_edge_step(&e0);
       mgx_edge_step(&e1);
    }

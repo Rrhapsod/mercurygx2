@@ -634,6 +634,72 @@ void m68k_set_cpu_type(unsigned int cpu_type)
 	}
 }
 
+#ifdef MERCURYGX2_M68K_SCAN_FOLD
+/* 111: scan loops folded. The SEGA sound driver's main loop looks for a
+ * command in its slots with
+ *     L: move.b (Ay),Dx ; beq T ; ...(a command) ; T: lea d(Ay),Ay ; dbf Dz,L
+ * Burning Rangers' 68000 spent about half of its time in it (16 slots, 36
+ * cycles each, every line). An iteration that finds a zero byte in sound
+ * RAM changes only Dx's low byte (0), the flags (N=Z'=V=C=0, X kept), Ay
+ * (+d) and Dz's low word (-1), and costs the same cycles; it is applied at
+ * once for as many iterations as the slice would run whole before Musashi
+ * stops (cycles left > one iteration) with the byte still zero and the dbf
+ * still taken. Nothing else runs during them: no writes, no interrupt
+ * (Musashi takes them only outside m68k_execute), reads of RAM only. The
+ * loop is learnt at a taken dbf whose target matches the pattern and its
+ * code words are checked again at each fold. */
+static struct { uint pc, w[7], x, y, z, cyc; sint32 d; } mgx_scan = {0xFFFFFFFFu};
+unsigned long long mgx_m68k_scan_folds, mgx_m68k_scan_iters;
+static uint mgx_scan_word(uint a) { return m68k_read_memory_16(ADDRESS_68K(a)); }
+static int mgx_scan_code(uint l, uint *w, uint *t)
+{
+	w[0] = mgx_scan_word(l);
+	if ((w[0] & 0xF1F8) != 0x1010) return 0;                  /* move.b (Ay),Dx */
+	w[1] = mgx_scan_word(l + 2);
+	if ((w[1] & 0xFF00) != 0x6700) return 0;                  /* beq */
+	w[2] = (w[1] & 0xFF) ? 0 : mgx_scan_word(l + 4);
+	*t = l + 4 + ((w[1] & 0xFF) ? (uint)(sint32)MAKE_INT_8(w[1] & 0xFF) : (uint)(sint32)MAKE_INT_16(w[2]));
+	if (*t >= 0x100000) return 0;
+	w[3] = mgx_scan_word(*t);
+	if (w[3] != (0x41E8u | ((w[0] & 7) << 9) | (w[0] & 7))) return 0; /* lea d16(Ay),Ay */
+	w[4] = mgx_scan_word(*t + 2);
+	w[5] = mgx_scan_word(*t + 4);
+	if ((w[5] & 0xFFF8) != 0x51C8) return 0;                  /* dbf Dz */
+	w[6] = mgx_scan_word(*t + 6);
+	return *t + 6 + (uint)(sint32)MAKE_INT_16(w[6]) == l;    /* back to L */
+}
+static void mgx_scan_learn(void)
+{
+	uint w[7], t, k;
+	const uint l = REG_PC;
+	if (l >= 0x100000 || !mgx_scan_code(l, w, &t) || REG_PPC != t + 4) return;
+	for (k = 0; k < 7; ++k) mgx_scan.w[k] = w[k];
+	mgx_scan.x = (w[0] >> 9) & 7; mgx_scan.y = w[0] & 7; mgx_scan.z = w[5] & 7;
+	mgx_scan.d = MAKE_INT_16(w[4]);
+	mgx_scan.cyc = CYC_INSTRUCTION[w[0]] + CYC_INSTRUCTION[w[1]] + CYC_INSTRUCTION[w[3]] + CYC_INSTRUCTION[w[5]] + CYC_DBCC_F_NOEXP;
+	mgx_scan.pc = l;
+}
+static void mgx_scan_fold(void)
+{
+	uint w[7], t, k, a, dz, n = 0;
+	sint32 r = GET_CYCLES();
+	if (!mgx_scan_code(mgx_scan.pc, w, &t)) { mgx_scan.pc = 0xFFFFFFFFu; return; }
+	for (k = 0; k < 7; ++k) if (w[k] != mgx_scan.w[k]) { mgx_scan.pc = 0xFFFFFFFFu; return; }
+	a = REG_A[mgx_scan.y]; dz = REG_D[mgx_scan.z] & 0xFFFF;
+	while (r > (sint32)mgx_scan.cyc && dz != 0 && ADDRESS_68K(a) < 0x100000 && m68k_read_memory_8(ADDRESS_68K(a)) == 0)
+	{
+		a = MASK_OUT_ABOVE_32(a + (uint)mgx_scan.d); --dz; r -= (sint32)mgx_scan.cyc; ++n;
+	}
+	if (!n) return;
+	REG_A[mgx_scan.y] = a;
+	REG_D[mgx_scan.x] = MASK_OUT_BELOW_8(REG_D[mgx_scan.x]);
+	REG_D[mgx_scan.z] = MASK_OUT_BELOW_16(REG_D[mgx_scan.z]) | dz;
+	FLAG_N = NFLAG_8(0); FLAG_Z = 0; FLAG_V = VFLAG_CLEAR; FLAG_C = CFLAG_CLEAR;
+	SET_CYCLES(r);
+	++mgx_m68k_scan_folds; mgx_m68k_scan_iters += n;
+}
+#endif
+
 /* Execute some instructions until we use up num_cycles clock cycles */
 /* ASG: removed per-instruction interrupt checks */
 int m68k_execute(int num_cycles)
@@ -664,6 +730,9 @@ int m68k_execute(int num_cycles)
 			/* Call external hook to peek at CPU */
 			m68ki_instr_hook(); /* auto-disable (see m68kcpu.h) */
 
+#ifdef MERCURYGX2_M68K_SCAN_FOLD
+			if(REG_PC == mgx_scan.pc) mgx_scan_fold();
+#endif
 			/* Record previous program counter */
 			REG_PPC = REG_PC;
 
@@ -671,6 +740,9 @@ int m68k_execute(int num_cycles)
 			REG_IR = m68ki_read_imm_16();
 			m68ki_instruction_jump_table[REG_IR]();
 			USE_CYCLES(CYC_INSTRUCTION[REG_IR]);
+#ifdef MERCURYGX2_M68K_SCAN_FOLD
+			if((REG_IR & 0xFFF8) == 0x51C8 && REG_PC != REG_PPC + 4 && REG_PC != mgx_scan.pc) mgx_scan_learn();
+#endif
 
 			/* Trace m68k_exception, if necessary */
 			m68ki_exception_if_trace(); /* auto-disable (see m68kcpu.h) */

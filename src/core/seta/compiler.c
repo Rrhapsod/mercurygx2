@@ -21,6 +21,7 @@
 
 #include <malloc.h>
 #include <stdlib.h>
+#include <string.h>
 
 
 extern void jit_exit();
@@ -33,7 +34,8 @@ extern void jit_macw();
 extern void jit_idle_loop0();
 #define MAX_BLOCK_INST	1024			/* NOTE: change this value eventually */
 #define BLOCK_ARR_SIZE	(4*1024*1024)/2		//TODO:x16?
-#define DRC_CODE_SIZE	1024*1024		/* 4Mb of instructions */
+#include "arena_size.h"
+#define DRC_CODE_SIZE	SETA_ARENA_WORDS	/* 4Mb of instructions (16 MiB: SETA_ARENA16) */
 
 /*Instruction metadata
  * we can get an instruction and store its metadata with information
@@ -125,6 +127,71 @@ u32 *drc_blocks;
 u32 ifc_array[4*1024] ATTRIBUTE_ALIGN(32);	//8k instructions
 
 u32 drc_code_pos = 0;
+#ifdef MERCURYGX2_SETA_REUSE
+#ifdef MERCURYGX2_SLAVE_CORE
+#error SETA_REUSE does not cover the speculative slave code region
+#endif
+/* MercuryGX2 (round 107): arena space for self-modifying code. Burning
+ * Rangers rewrites instructions inside six small blocks ~100 times a frame;
+ * each recompile appended its code, the arena filled every ~30 frames and
+ * HashClearAll threw the whole working set away. A block index that was
+ * invalidated once gets, at its next compile, a region sized for the worst
+ * case of its instruction count; when that block is invalidated the region
+ * becomes free for the same index, and later compiles of the index that fit
+ * are emitted there instead of at the end of the arena. Only an index
+ * reuses its own region. _jit_GenBlock runs from the dispatcher only (no
+ * generated code is active then), so the old code is never executing when
+ * it is overwritten; the region is published (copied, cache-flushed) as any
+ * new block. Entries are direct-mapped; a collision only loses the reuse. */
+#define SETA_REUSE_SLOTS 4096
+static struct {u32 indx,pos,cap,state;} seta_reuse[SETA_REUSE_SLOTS]; /* state 0 none, 1 invalidated without region, 2 region in use, 3 region free */
+u32 seta_reuse_hits,seta_reuse_slack,seta_reuse_overflow;
+static unsigned reuse_slot(u32 indx) {return (indx*2654435761u)>>20;}
+void seta_reuse_release(u32 indx) {
+	const unsigned k=reuse_slot(indx);
+	if (seta_reuse[k].indx==indx && seta_reuse[k].state>=2) seta_reuse[k].state=3;
+	else if (seta_reuse[k].state!=2 || seta_reuse[k].indx==indx) {seta_reuse[k].indx=indx;seta_reuse[k].state=1;} /* a region in use by another index is kept */
+}
+static void seta_reuse_clear(void) {for (unsigned k=0;k<SETA_REUSE_SLOTS;++k) seta_reuse[k].state=0;}
+#endif
+#ifdef MERCURYGX2_SETA_VERSIONS
+#ifndef MERCURYGX2_SETA_REUSE
+#error SETA_VERSIONS extends SETA_REUSE
+#endif
+#ifdef MERCURYGX2_SETA_DCACHE
+#error SETA_VERSIONS: the instruction-fetch hook depends on seta_ifetch_on at compile time
+#endif
+/* MercuryGX2 (round 108): compiled versions of rewritten blocks. Burning
+ * Rangers patches the same instructions of six blocks back and forth about
+ * 130 times a frame; SETA_REUSE kept the arena from filling, but every
+ * rewrite still cost a compile and a publish (two codegen mode switches),
+ * ~1.6 ms a frame on the console. An index that was invalidated keeps up to
+ * four compiled versions, each with a copy of the SH-2 words it was compiled
+ * from. When the index is looked up again and the words in memory equal a
+ * version's, that version is installed without compiling. The generated
+ * code depends only on the block's words and address: literals are read on
+ * execution, blocks reach each other through the table, and the compile-time
+ * switches (LDC end, linking) are fixed for the session. A version's region
+ * is overwritten only when it is chosen as the victim of a new compile, and
+ * the region it replaces is never installed then (its index is being
+ * compiled). Direct-mapped by index; an owner recently used is not evicted,
+ * and a slot lost only means compiling as before. HashClearAll clears all. */
+#define SETA_VER_SLOTS 1024
+#define SETA_VER_N 4
+#define SETA_VER_WORDS 64
+struct seta_version {u32 pos,cap,blk,addr,count;u16 w[SETA_VER_WORDS];};
+static struct {u32 indx,own,used,victim,stamp;struct seta_version v[SETA_VER_N];} seta_ver[SETA_VER_SLOTS];
+u32 seta_ver_hits,seta_ver_stores,seta_ver_clock;
+static unsigned ver_slot(u32 indx) {return (indx*2654435761u)>>22;}
+/* runtime.c: the block at indx was invalidated. */
+void seta_ver_release(u32 indx) {
+	const unsigned k=ver_slot(indx);
+	if (seta_ver[k].own && seta_ver[k].indx==indx) return;
+	if (seta_ver[k].own && seta_ver[k].used && seta_ver_clock-seta_ver[k].stamp<65536u) return; /* in use by another index */
+	seta_ver[k].own=1;seta_ver[k].indx=indx;seta_ver[k].used=0;seta_ver[k].victim=0;seta_ver[k].stamp=seta_ver_clock;
+}
+static void seta_ver_clear(void) {for (unsigned k=0;k<SETA_VER_SLOTS;++k) seta_ver[k].own=0;}
+#endif
 static unsigned seta_linear;
 #ifdef MERCURYGX2_SETA_LDC_IRQ
 /* MercuryGX2: LDC Rm,SR and LDC.L @Rm+,SR (outside a delay slot) end the
@@ -1644,7 +1711,29 @@ u32 _jit_GenBlock(u32 addr)
 		return blk;
 	}
 
+#ifdef MERCURYGX2_SETA_VERSIONS
+	{	/* See seta_ver above: the words in memory equal a compiled version. */
+		const unsigned vk = ver_slot(drc_indx);
+		if (seta_ver[vk].own && seta_ver[vk].indx == drc_indx) {
+			for (u32 j = 0; j < seta_ver[vk].used; ++j) {
+				const struct seta_version *v = &seta_ver[vk].v[j];
+				u32 n = 0;
+				if (v->addr != addr) continue;
+				while (n < v->count && seta_fetch(addr + 2 * n) == v->w[n]) ++n;
+				if (n == v->count) {
+					seta_mark_source(addr, v->count * 2);
+					drc_blocks[drc_indx] = v->blk;
+					++seta_ver_hits; seta_ver[vk].stamp = ++seta_ver_clock;
+					return v->blk;
+				}
+			}
+		}
+	}
+#endif
 	u16 *inst_ptr = _jit_GenIFCBlock(addr);
+#ifdef MERCURYGX2_SETA_VERSIONS
+	const u16 *const ver_words = inst_ptr;
+#endif
     
 
 #ifdef MERCURYGX2_SLAVE_CORE
@@ -1662,6 +1751,39 @@ u32 _jit_GenBlock(u32 addr)
 	if (drc_code_pos + (block_data.instr_count * 64 + 64) >= DRC_CODE_SIZE - 128) {
 		HashClearAll();
 	}
+#endif
+#ifdef MERCURYGX2_SETA_REUSE
+	/* See seta_reuse above: emit into this index's free region, or give an
+	 * index that was invalidated before a worst-case region at the end. */
+	u32 reuse_pos = 0, reuse_slot_k = SETA_REUSE_SLOTS, reuse_cap = 0;
+	u32 *const emit_pos = &reuse_pos;
+#ifdef MERCURYGX2_SETA_VERSIONS
+	unsigned ver_k = SETA_VER_SLOTS, ver_j = 0, ver_grow = 0, ver_end = 0;
+	u32 ver_cap = 0;
+#endif
+	{
+		const unsigned k = reuse_slot(drc_indx);
+		const u32 need = block_data.instr_count * 64 + 64;
+#ifdef MERCURYGX2_SETA_VERSIONS
+		const unsigned vk = ver_slot(drc_indx);
+		if (seta_ver[vk].own && seta_ver[vk].indx == drc_indx && block_data.instr_count <= SETA_VER_WORDS) {
+			ver_k = vk;
+			if (seta_ver[vk].used < SETA_VER_N) { ver_j = seta_ver[vk].used; ver_grow = 1; }
+			else { ver_j = seta_ver[vk].victim; seta_ver[vk].victim = (ver_j + 1) % SETA_VER_N; }
+			if (!ver_grow && seta_ver[vk].v[ver_j].cap >= need) { reuse_pos = seta_ver[vk].v[ver_j].pos; ver_cap = seta_ver[vk].v[ver_j].cap; }
+			else { reuse_pos = *code_pos; ver_cap = need; ver_end = 1; }
+		} else
+#endif
+		if (seta_reuse[k].indx == drc_indx && seta_reuse[k].state == 3 && seta_reuse[k].cap >= need) {
+			reuse_pos = seta_reuse[k].pos; reuse_slot_k = k; ++seta_reuse_hits;
+		} else if (seta_reuse[k].indx == drc_indx && seta_reuse[k].state != 2 && seta_reuse[k].state != 0) {
+			/* the region (if any) is too small: a new worst-case one at the end */
+			reuse_pos = *code_pos; reuse_cap = need; reuse_slot_k = k; ++seta_reuse_slack;
+		} else {
+			reuse_pos = *code_pos;
+		}
+	}
+#define code_pos emit_pos
 #endif
 
 	u32 *icache_ptr = &drc_code[*code_pos];
@@ -1926,6 +2048,23 @@ u32 _jit_GenBlock(u32 addr)
 	s32 len = ((u8*) icache_ptr - (u8*) blk);
 	u32 iblock_pos = ((u32) blk) & ~0x1F;
 	(void)iblock_pos;
+#ifdef MERCURYGX2_SETA_REUSE
+	if (reuse_slot_k < SETA_REUSE_SLOTS && (u32)(len >> 2) > (reuse_cap ? reuse_cap : seta_reuse[reuse_slot_k].cap)) {
+		/* Never expected (the size is the arena's own worst case): the code
+		 * ran past its region in the mirror, so start a clean arena and
+		 * compile again without reuse. */
+		++seta_reuse_overflow;
+		HashClearAll();
+		return _jit_GenBlock(addr);
+	}
+#ifdef MERCURYGX2_SETA_VERSIONS
+	if (ver_k < SETA_VER_SLOTS && (u32)(len >> 2) > ver_cap) { /* same guard for a version region */
+		++seta_reuse_overflow;
+		HashClearAll();
+		return _jit_GenBlock(addr);
+	}
+#endif
+#endif
     if (!seta_publish(emission_start, (unsigned)len)) return (u32)jit_exit;
     blk = seta_rx(emission_start);
 #ifdef MERCURYGX2_SLAVE_CORE
@@ -1934,7 +2073,30 @@ u32 _jit_GenBlock(u32 addr)
 #endif
     seta_mark_source(addr, block_data.instr_count * 2);
 	drc_blocks[drc_indx] = blk;
+#ifdef MERCURYGX2_SETA_REUSE
+#undef code_pos
+#ifdef MERCURYGX2_SETA_VERSIONS
+	if (ver_k < SETA_VER_SLOTS) {
+		struct seta_version *v = &seta_ver[ver_k].v[ver_j];
+		if (ver_end) { v->pos = drc_code_pos; v->cap = ver_cap; drc_code_pos += ver_cap; }
+		v->blk = blk; v->addr = addr; v->count = block_data.instr_count;
+		memcpy(v->w, ver_words, block_data.instr_count * 2);
+		if (ver_grow) ++seta_ver[ver_k].used;
+		++seta_ver_stores; seta_ver[ver_k].stamp = ++seta_ver_clock;
+	} else
+#endif
+	if (reuse_slot_k < SETA_REUSE_SLOTS) {
+		if (reuse_cap) { /* new region at the end of the arena, worst-case size */
+			seta_reuse[reuse_slot_k].pos = drc_code_pos; seta_reuse[reuse_slot_k].cap = reuse_cap;
+			drc_code_pos += reuse_cap;
+		}
+		seta_reuse[reuse_slot_k].state = 2;
+	} else {
+		drc_code_pos += len >> 2;
+	}
+#else
 	*code_pos += len >> 2;
+#endif
 
 	return blk;
 }
@@ -2066,6 +2228,12 @@ void HashClearAll(void)
 	}
 #endif
 	drc_code_pos = 0;
+#ifdef MERCURYGX2_SETA_REUSE
+	seta_reuse_clear();
+#endif
+#ifdef MERCURYGX2_SETA_VERSIONS
+	seta_ver_clear();
+#endif
     seta_clear_sources();
 }
 #ifdef MERCURYGX2_SLAVE_CORE

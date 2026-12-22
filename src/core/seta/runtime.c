@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "runtime.h"
 #include "compiler.h"
+#include "arena_size.h"
 #ifdef MERCURYGX2_SETA_FASTPATH
 #include "fastpath.h"
 #endif
@@ -29,7 +30,7 @@
 #endif
 #define SETA_UNIT (1u<<SETA_UNIT_SHIFT)
 /* All allocations are static for this bounded experiment. No per-block malloc. */
-static u32 code[1024*1024] ATTRIBUTE_ALIGN(32);
+static u32 code[SETA_ARENA_WORDS] ATTRIBUTE_ALIGN(32);
 #ifdef MERCURYGX2_SETA_FASTPATH
 /* jit_code.S reads these four objects directly (block lookup, RAM access,
  * code-page test). Same contents and meaning as the private ones below. */
@@ -259,6 +260,38 @@ void seta_mark_source(u32 a,unsigned bytes) {
 /* Diagnosis only (never in a candidate): source bytes of the block compiled at pc. */
 unsigned seta_debug_block_bytes(u32 pc) {unsigned i=physical(pc)>>1;return tags[i]==pc?lengths[i]:0;}
 #endif
+#ifdef MGX_SETA_INV_HIST
+/* Test builds only (round 107): invalidated blocks by 256-byte page of the
+ * write that hit them, SH-2 stores and external (DMA) notifications apart,
+ * with the last block PC and write address. The test runner reads them with
+ * mgx_seta_inv_hist (no stdio here: the object is built with newlib). */
+static int ih_store;
+static u32 ih_cnt[1u<<16][2],ih_addr[1u<<16],ih_pc[1u<<16],ih_len[1u<<16];
+int mgx_seta_inv_hist(unsigned k,u32 out[5]) {
+ if(k>=(1u<<16))return 0;
+ out[0]=ih_addr[k];out[1]=ih_cnt[k][0];out[2]=ih_cnt[k][1];out[3]=ih_pc[k];out[4]=ih_len[k];return 1;
+}
+static void ih_note(u32 a,unsigned i) {
+ const unsigned k=(a>>8)&0xFFFF;++ih_cnt[k][ih_store?0:1];ih_addr[k]=a;ih_pc[k]=tags[i];ih_len[k]=lengths[i];
+}
+#define IH_NOTE(a,i) ih_note(a,i)
+#define IH_STORE(x) (ih_store=(x))
+#else
+#define IH_NOTE(a,i) ((void)0)
+#define IH_STORE(x) ((void)0)
+#endif
+#ifdef MERCURYGX2_SETA_REUSE
+/* compiler.c: the block's arena region may be reused by the same index. */
+extern void seta_reuse_release(u32 indx);
+#ifdef MERCURYGX2_SETA_VERSIONS
+extern void seta_ver_release(u32 indx);
+#define REUSE_RELEASE(i) do {seta_reuse_release(i);seta_ver_release(i);} while(0)
+#else
+#define REUSE_RELEASE(i) seta_reuse_release(i)
+#endif
+#else
+#define REUSE_RELEASE(i) ((void)0)
+#endif
 void seta_invalidate(u32 a,unsigned bytes) {
  /* Maximum block: 128 instructions + delay slot. Invalidate intersecting
   * entry ranges, including preceding pages/aliases, without resetting the
@@ -292,7 +325,8 @@ void seta_invalidate(u32 a,unsigned bytes) {
     i=(bank|((u32)o&0xfffffu))>>1;
     {const s32 distance=(s32)(p&0xfffffu)-o;
      if(lengths[i] && (distance<0 || lengths[i]>(unsigned)distance)) {
-      table[i]=(u32)_jit_GenBlock;remove_source(i);++stats.invalidations;
+      IH_NOTE(a+off,i);
+      table[i]=(u32)_jit_GenBlock;remove_source(i);REUSE_RELEASE(i);++stats.invalidations;
 #ifdef MERCURYGX2_SETA_STORE_RUNS
       if(sh_ctx)sh_ctx->smc_exit=1;
 #endif
@@ -319,7 +353,7 @@ void seta_invalidate(u32 a,unsigned bytes) {
     unsigned q=(p&~0xfffffu)|((first+delta)&0xfffffu),i=q>>1;
     int distance=(int)(p-first)-delta;
     if(lengths[i] && (distance<0 || lengths[i]>(unsigned)distance)) {
-     table[i]=(u32)_jit_GenBlock;remove_source(i);++stats.invalidations;
+     table[i]=(u32)_jit_GenBlock;remove_source(i);REUSE_RELEASE(i);++stats.invalidations;
 #ifdef MERCURYGX2_SETA_STORE_RUNS
      if(sh_ctx)sh_ctx->smc_exit=1;
 #endif
@@ -413,11 +447,11 @@ static void write_value(u32 a,unsigned n,u32 v) {
 #ifdef MERCURYGX2_FAST_RAM
  if(!(a&(n-1))) {
   u8 *p=seta_ram_pointer(&ram,a,1);
-  if(p) {seta_ram_write(p,n,v);seta_invalidate(a,n);RAM_WAIT(a);WU_END(a) return;}
+  if(p) {seta_ram_write(p,n,v);IH_STORE(1);seta_invalidate(a,n);IH_STORE(0);RAM_WAIT(a);WU_END(a) return;}
  }
 #endif
  if((a&(n-1)) || !bus.write(bus.opaque,a,n,v)) {stats.fault_address=a;fail();return;}
- seta_invalidate(a,n);WU_END(a)
+ IH_STORE(1);seta_invalidate(a,n);IH_STORE(0);WU_END(a)
 }
 #ifdef MERCURYGX2_SETA_FASTPATH
 #ifndef MERCURYGX2_FAST_RAM

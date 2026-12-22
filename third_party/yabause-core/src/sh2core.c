@@ -36,6 +36,9 @@ extern void mgx_probe_dma(int kind, u32 src, u32 dst, u32 count, u32 mode);
 #include "cs1.h"
 #include "cs2.h"
 #include "scsp.h"
+#ifdef MERCURYGX2_SOUND_POSTED_WRITES
+void MgxSoundDmaSync(void); /* scsp.c */
+#endif
 #include "vdp1.h"
 #include "vdp2.h"
 #include "ygr.h"
@@ -309,11 +312,75 @@ void SH2PowerOn(SH2_struct *context) {
 #ifdef MERCURYGX2_PROBE_PC_TRACE
 extern void mgx_probe_slice(SH2_struct *context,u32 cycles,int end); /* host probe only: idle-loop verification */
 #endif
+#ifdef MERCURYGX2_SINIT_PENDING
+/* 108: the master runs its whole slice before the slave's. A second SINIT
+ * written while the slave's input capture flag is still set by a SINIT of
+ * the same master slice would merge with the first, although on hardware
+ * the slave, running alongside, can clear the flag in between and see both
+ * (Mr. Bones: the master writes SINIT twice about 40 cycles apart and the
+ * slave's command waits for the second capture). Such a SINIT is kept
+ * pending and captured when the slave clears the flag (OnchipWriteByte
+ * FTCSR). Once the slave's slice has started, the flag is no longer fresh:
+ * a SINIT then merges as on hardware while the slave is busy. At most one
+ * capture is kept. */
+#ifdef MERCURYGX2_SLAVE_CORE
+#error SINIT_PENDING: the speculative slave core runs the slave slice elsewhere
+#endif
+static int mgx_sinit_fresh, mgx_sinit_pending;
+unsigned long long mgx_sinit_pended;
+static void MgxSlaveCapture(void)
+{
+   SSH2->onchip.FTCSR |= 0x80;
+   SSH2->onchip.FICR = SSH2->onchip.FRC.all;
+   if (SSH2->onchip.TIER & 0x80)
+      SH2SendInterrupt(SSH2, (SSH2->onchip.VCRC >> 8) & 0x7F, (SSH2->onchip.IPRB >> 8) & 0xF);
+}
+#endif
+#ifdef MERCURYGX2_SH2_DMA_AHEAD
+/* 110: the on-chip DMAC runs alongside its CPU on hardware (Mednafen: the
+ * DMA event fires one cycle after CHCR/DMAOR start it and shares the bus
+ * with the CPU from then on). Yabause ticked it only after the CPU's whole
+ * slice, so with the Seta core the code after a DMA start read the
+ * destination as it was before the DMA. Deep Fear (physical 102/103) copies
+ * a movie header's entry count with a 2-byte DMA (0604CA54, returns at once)
+ * and reads it 20 instructions later: it read the old 0, took the next room
+ * from the wrong bytes (S013606.C233), the file lookup failed and its error
+ * handler went to the BIOS CD menu. When a DMA starts inside a slice, the
+ * slice's DMA ticks run at once (the same number of ticks as at the slice
+ * end, so the DMA ends the slice where it did before); SH2Exec then skips
+ * them. mgx_sh2_budget_hook (Seta core): the cycles of sh's running slice,
+ * 0 outside one. */
+u32 (*mgx_sh2_budget_hook)(SH2_struct *sh);
+static u32 mgx_sh2_dma_ahead[2];
+unsigned long long mgx_sh2_dma_aheads;
+static void MgxSh2DmaAhead(SH2_struct *sh)
+{
+   u32 budget;
+   if (!mgx_sh2_budget_hook || sh->model != SHMT_SH2) return;
+   budget = mgx_sh2_budget_hook(sh);
+   if (!budget) return;
+   ++mgx_sh2_dma_aheads;
+   mgx_sh2_dma_ahead[sh->isslave != 0] = budget;
+   sh2_dma_exec(sh, budget);
+}
+/* DMA ticks still owed at the end of a slice of `cycles` */
+static u32 MgxSh2DmaRest(SH2_struct *sh, u32 cycles)
+{
+   const unsigned i = sh->isslave != 0;
+   const u32 ahead = mgx_sh2_dma_ahead[i];
+   mgx_sh2_dma_ahead[i] = 0;
+   return cycles > ahead ? cycles - ahead : 0;
+}
+#endif
 void FASTCALL SH2Exec(SH2_struct *context, u32 cycles)
 {
    MGX_PROFILE_BEGIN(context->isslave ? MGX_PERF_SLAVE : MGX_PERF_MASTER);
 #ifdef MERCURYGX2_PROBE_PC_TRACE
    mgx_probe_slice(context, cycles, 0);
+#endif
+#ifdef MERCURYGX2_SINIT_PENDING
+   if (context == SSH2)
+      mgx_sinit_fresh = 0; /* the slave can see the flag from now on */
 #endif
    context->core->Exec(context, cycles);
 #ifdef MERCURYGX2_PROBE_PC_TRACE
@@ -335,7 +402,11 @@ void FASTCALL SH2Exec(SH2_struct *context, u32 cycles)
    WDTExec(context, cycles);
 
    if (context->model == SHMT_SH2 && yabsys.use_sh2_dma_timing)
+#ifdef MERCURYGX2_SH2_DMA_AHEAD
+      sh2_dma_exec(context, MgxSh2DmaRest(context, cycles));
+#else
       sh2_dma_exec(context, cycles);
+#endif
 
    if (UNLIKELY(context->cycles < cycles))
       context->cycles = 0;
@@ -352,7 +423,11 @@ void SH2ExecTail(SH2_struct *context, u32 cycles)
    FRTExec(context, cycles);
    WDTExec(context, cycles);
    if (context->model == SHMT_SH2 && yabsys.use_sh2_dma_timing)
+#ifdef MERCURYGX2_SH2_DMA_AHEAD
+      sh2_dma_exec(context, MgxSh2DmaRest(context, cycles));
+#else
       sh2_dma_exec(context, cycles);
+#endif
    if (UNLIKELY(context->cycles < cycles))
       context->cycles = 0;
    else
@@ -1151,6 +1226,10 @@ void OnchipReset(SH2_struct *context) {
    context->onchip.RDR = 0x00;
    context->onchip.TIER = 0x01;
    context->onchip.FTCSR = 0x00;
+#ifdef MERCURYGX2_SINIT_PENDING
+   if (context == SSH2)
+      mgx_sinit_fresh = mgx_sinit_pending = 0;
+#endif
    context->onchip.FRC.all = 0x0000;
    context->onchip.OCRA = 0xFFFF;
    context->onchip.OCRB = 0xFFFF;
@@ -1461,7 +1540,18 @@ void FASTCALL OnchipWriteByte(SH2_struct *sh, u32 addr, u8 val) {
          sh->onchip.TIER = (val & 0x8E) | 0x1;
          return;
       case 0x011:
+#ifdef MERCURYGX2_PROBE_ICF_LOG
+         { extern unsigned long long mercury_saturn_frames(void);
+           fprintf(stderr, "ICF ftcsr_write f=%llu cpu=%s old=%02x val=%02x pc=%08x\n", mercury_saturn_frames(), sh == SSH2 ? "S" : "M", sh->onchip.FTCSR, val, (unsigned)sh->regs.PC); }
+#endif
          sh->onchip.FTCSR = (sh->onchip.FTCSR & (val & 0xFE)) | (val & 0x1);
+#ifdef MERCURYGX2_SINIT_PENDING
+         if (sh == SSH2 && mgx_sinit_pending && !(sh->onchip.FTCSR & 0x80))
+         {
+            mgx_sinit_pending = 0;
+            MgxSlaveCapture();
+         }
+#endif
          return;
       case 0x012:
          sh->onchip.FRC.part.H = val;
@@ -1840,6 +1930,9 @@ void FASTCALL OnchipWriteLong(SH2_struct *sh, u32 addr, u32 val)  {
                 mgx_probe_dma(1 + (sh != MSH2), sh->onchip.SAR0, sh->onchip.DAR0, sh->onchip.TCR0, sh->onchip.CHCR0);
 #endif
                 sh->onchip.dma0_active = 1;
+#ifdef MERCURYGX2_SH2_DMA_AHEAD
+                MgxSh2DmaAhead(sh);
+#endif
             }
             else
                 DMAExec(sh);
@@ -1867,6 +1960,9 @@ void FASTCALL OnchipWriteLong(SH2_struct *sh, u32 addr, u32 val)  {
                 mgx_probe_dma(1 + (sh != MSH2), sh->onchip.SAR1, sh->onchip.DAR1, sh->onchip.TCR1, sh->onchip.CHCR1);
 #endif
                 sh->onchip.dma1_active = 1;
+#ifdef MERCURYGX2_SH2_DMA_AHEAD
+                MgxSh2DmaAhead(sh);
+#endif
             }
             else
                 DMAExec(sh);
@@ -1892,6 +1988,10 @@ void FASTCALL OnchipWriteLong(SH2_struct *sh, u32 addr, u32 val)  {
                    sh->onchip.dma0_active = 1;
                 if ((sh->onchip.CHCR1 & 0x3) == 1)
                    sh->onchip.dma1_active = 1;
+#ifdef MERCURYGX2_SH2_DMA_AHEAD
+                if (sh->onchip.dma0_active || sh->onchip.dma1_active)
+                   MgxSh2DmaAhead(sh);
+#endif
             }
             else
             {
@@ -2388,6 +2488,9 @@ u32 sh2_dma_access(u32 addr, u32 data, int is_read, int size)
    else if (addr >= 0x5a00000 && addr <= 0x5afffff)
    {
       //sound ram
+#ifdef MERCURYGX2_SOUND_POSTED_WRITES
+      MgxSoundDmaSync(); /* 110: jobs done and posted SH-2 writes applied first */
+#endif
       if (is_read)
       {
          if (size == 0)
@@ -2914,6 +3017,19 @@ void FASTCALL SSH2InputCaptureWriteWord(SH2_struct *sh, UNUSED u32 addr, UNUSED 
 {
 #ifdef MERCURYGX2_SLAVE_CORE
    ++mgx_ssh2_events;
+#endif
+#ifdef MERCURYGX2_PROBE_ICF_LOG
+   { extern unsigned long long mercury_saturn_frames(void);
+     fprintf(stderr, "ICF sinit f=%llu old=%02x mpc=%08x spc=%08x\n", mercury_saturn_frames(), SSH2->onchip.FTCSR, (unsigned)MSH2->regs.PC, (unsigned)SSH2->regs.PC); }
+#endif
+#ifdef MERCURYGX2_SINIT_PENDING
+   if ((SSH2->onchip.FTCSR & 0x80) && mgx_sinit_fresh)
+   {
+      mgx_sinit_pending = 1;
+      ++mgx_sinit_pended;
+      return;
+   }
+   mgx_sinit_fresh = 1;
 #endif
    // Set Input Capture Flag
    SSH2->onchip.FTCSR |= 0x80;

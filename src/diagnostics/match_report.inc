@@ -1,4 +1,26 @@
 // SPDX-License-Identifier: GPL-2.0-only
+/* 0.5.1 (round 104): the session input so far, written once a second (the
+   buttons that changed since the last part). Physical 96 froze in Saturn
+   Bomberman and its input, logged only at the stop, was lost with it; with
+   these parts a frozen session replays off the console up to its last second.
+   tools/input_from_log.py reads them when no complete INPUT block follows. */
+void match_input_progress() {
+    static uint32_t logged_session=0,logged_count=0;
+    const uint16_t *b=nullptr;uint64_t first=0;uint32_t count=0,overflow=0,session=0;
+    mgx_match_inputs(&b,&first,&count,&overflow,&session);
+    if(!b || !session)return;
+    if(session!=logged_session || count<logged_count) {logged_session=session;logged_count=0;}
+    if(count==logged_count)return;
+    WHBLogPrintf("INPUT part session=%u first_frame=%llu frames=%u overflow=%u",unsigned(session),
+        static_cast<unsigned long long>(first),unsigned(count),unsigned(overflow));
+    const uint32_t *a=mgx_match_input_axes();
+    for(uint32_t k=logged_count;k<count;++k)
+        if(a) {
+            if(!k || b[k]!=b[k-1] || a[k]!=a[k-1])WHBLogPrintf("INPUT session=%u frame=%llu buttons=%04x axes=%08x",unsigned(session),
+                static_cast<unsigned long long>(first+k),unsigned(b[k]),unsigned(a[k]));
+        } else if(!k || b[k]!=b[k-1])WHBLogPrintf("INPUT session=%u frame=%llu buttons=%04x",unsigned(session),static_cast<unsigned long long>(first+k),unsigned(b[k]));
+    logged_count=count;
+}
 // Called only after emulation stops/returns to menu, never from a callback.
 void match_report() {
     MgxMatchStats stats{};mgx_match_stats(&stats);

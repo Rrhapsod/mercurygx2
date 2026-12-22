@@ -22,6 +22,9 @@ bool ends_with_cue(const char *name) {
 #ifdef MERCURYGX2_DISC_CHD
         || !std::strcmp(e, "chd")
 #endif
+#ifdef MERCURYGX2_DISC_M3U
+        || !std::strcmp(e, "m3u") /* 102: multi-disc playlist */
+#endif
         ;
 }
 bool is_dir(const std::string &path, const dirent *e) {
@@ -87,7 +90,35 @@ bool has_ext(const std::string &path, const char *ext) {
 }
 }
 
+bool is_playlist(const std::string &path) {return has_ext(path, ".m3u");}
+
+std::vector<std::string> read_playlist(const std::string &m3u) {
+    std::vector<std::string> out;
+    FILE *f=std::fopen(m3u.c_str(), "r");
+    if(!f) return out;
+    char line[600];
+    while(std::fgets(line, sizeof(line), f) && out.size() < 16) {
+        std::string l(line);
+        if(out.empty() && l.size() >= 3 && uint8_t(l[0]) == 0xEF && uint8_t(l[1]) == 0xBB && uint8_t(l[2]) == 0xBF) l.erase(0, 3); /* UTF-8 BOM */
+        while(!l.empty() && (l.back() == '\n' || l.back() == '\r' || l.back() == ' ' || l.back() == '\t')) l.pop_back();
+        size_t b=0;
+        while(b < l.size() && (l[b] == ' ' || l[b] == '\t')) ++b;
+        l.erase(0, b);
+        if(l.empty() || l[0] == '#') continue;
+        for(auto &c : l) if(c == '\\') c='/';
+        if(l.rfind("./", 0) == 0) l.erase(0, 2);
+        const bool absolute=l[0] == '/' || l.find(":/") != std::string::npos;
+        out.push_back(absolute ? l : folder_of(m3u) + "/" + l);
+    }
+    std::fclose(f);
+    return out;
+}
+
 bool read_disc_header(const std::string &cue, std::string &product, std::string &areas) {
+    if(is_playlist(cue)) {
+        const auto discs=read_playlist(cue);
+        return !discs.empty() && !is_playlist(discs[0]) && read_disc_header(discs[0], product, areas);
+    }
     if(has_ext(cue, ".iso")) { /* 0.3.1: user data from the first byte */
         FILE *b=std::fopen(cue.c_str(), "rb");
         if(!b) return false;
@@ -206,6 +237,18 @@ void Catalog::scan(const std::string &root) {
 }
 
 void Catalog::finish() {
+#ifdef MERCURYGX2_DISC_M3U
+    {   /* 102: the discs listed by a playlist show only as the playlist */
+        std::vector<std::string> members;
+        for(const auto &g : games_)
+            if(is_playlist(g.path))
+                for(const auto &d : read_playlist(g.path)) members.push_back(lower(d));
+        if(!members.empty())
+            games_.erase(std::remove_if(games_.begin(), games_.end(), [&](const Game &g) {
+                return !is_playlist(g.path) && std::find(members.begin(), members.end(), lower(g.path)) != members.end();
+            }), games_.end());
+    }
+#endif
     std::sort(games_.begin(), games_.end(), [](const Game &a, const Game &b) {
         const auto la=lower(a.name), lb=lower(b.name);
         return la == lb ? a.path < b.path : la < lb;

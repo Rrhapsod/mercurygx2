@@ -589,6 +589,12 @@ static void MercuryVdp1BudgetInit(void)
 }
 #endif
 #endif
+#ifdef MERCURYGX2_SOUND_YIELD
+/* MercuryGX2 (round 108): sound_worker.c (Wii U). A VDP1 lane that shares its
+ * core with the sound worker at the same priority lets a posted sound job run
+ * between two commands; elsewhere it returns at once. Timing only. */
+extern void mgx_sound_yield_point(void) __attribute__((weak));
+#endif
 void Vdp1DrawCommands(u8 * ram, Vdp1 * regs, u8* back_framebuffer)
 {
    u16 command = T1ReadWord(ram, regs->addr);
@@ -689,6 +695,9 @@ void Vdp1DrawCommands(u8 * ram, Vdp1 * regs, u8* back_framebuffer)
 
       command = T1ReadWord(ram, regs->addr);
       commandCounter++;
+#ifdef MERCURYGX2_SOUND_YIELD
+      if (mgx_sound_yield_point) mgx_sound_yield_point();
+#endif
    }
 #ifdef MERCURYGX2_VDP1_BUDGET
    if (!cut && spent > mgx_vdp1_budget_max && MercuryVdp1LaneIsFirst(regs)) mgx_vdp1_budget_max = spent;

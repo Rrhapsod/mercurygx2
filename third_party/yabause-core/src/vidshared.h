@@ -241,6 +241,10 @@ typedef struct
    int screenover;
    int msb;
    int linescreen;
+#ifdef MERCURYGX2_VDP2_COEF_CRAM
+   int coefcram;      /* RAMCTL CRKTE: coefficient table in the upper half of the color RAM */
+   u8 *coefcramptr;   /* the color RAM the frame is drawn with */
+#endif
 
    void FASTCALL (* PlaneAddr)(void *, int, Vdp2*);
 } vdp2rotationparameterfp_struct;
@@ -750,6 +754,28 @@ static INLINE void Vdp2ReadCoefficient(vdp2rotationparameter_struct *parameter, 
 
 //////////////////////////////////////////////////////////////////////////////
 
+#ifdef MERCURYGX2_VDP2_COEF_CRAM
+/* 101: with RAMCTL bit 15 (CRKTE) the coefficient table is the upper half of
+ * the color RAM, 0x400 words, the address masked to it (Mednafen ReadCoeff:
+ * &CRAM[0x400], offset & 0x3FF words). Yabause always read the VRAM
+ * (Clockwork Knight 2 title: per-dot coefficients read from the wrong RAM). */
+static INLINE u32 MgxCoefWord(vdp2rotationparameterfp_struct *p, u8 *ram, u32 addr)
+{
+   if (p->coefcram && p->coefcramptr) return T2ReadWord(p->coefcramptr, 0x800 + (addr & 0x7FE));
+   return T1ReadWord(ram, addr);
+}
+static INLINE u32 MgxCoefLong(vdp2rotationparameterfp_struct *p, u8 *ram, u32 addr)
+{
+   if (p->coefcram && p->coefcramptr) return T2ReadLong(p->coefcramptr, 0x800 + (addr & 0x7FC));
+   return T1ReadLong(ram, addr);
+}
+#define MGX_COEF_W(p, ram, a) MgxCoefWord(p, ram, a)
+#define MGX_COEF_L(p, ram, a) MgxCoefLong(p, ram, a)
+#else
+#define MGX_COEF_W(p, ram, a) T1ReadWord(ram, a)
+#define MGX_COEF_L(p, ram, a) T1ReadLong(ram, a)
+#endif
+
 static INLINE void Vdp2ReadCoefficientFP(vdp2rotationparameterfp_struct *parameter, u32 addr, u8* ram)
 {
    switch (parameter->coefmode)
@@ -769,13 +795,13 @@ static INLINE void Vdp2ReadCoefficientFP(vdp2rotationparameterfp_struct *paramet
 
          if (parameter->coefdatasize == 2)
          {
-            i = T1ReadWord(ram, addr);
+            i = MGX_COEF_W(parameter, ram, addr);
             parameter->msb = (i >> 15) & 0x1;
             parameter->Xp = (signed) ((i & 0x7FFF) | (i & 0x4000 ? 0xFFFFC000 : 0x00000000)) * 16384;
          }
          else
          {
-            i = T1ReadLong(ram, addr);
+            i = MGX_COEF_L(parameter, ram, addr);
             parameter->msb = (i >> 31) & 0x1;
             parameter->linescreen = (i >> 24) & 0x7F;
             parameter->Xp = (signed) ((i & 0x007FFFFF) | (i & 0x00800000 ? 0xFF800000 : 0x00000000)) * 256;

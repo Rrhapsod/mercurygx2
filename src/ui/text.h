@@ -25,9 +25,11 @@ struct Text {
     const char *upd_notice;
     const char *s_fps, *s_fps_d, *s_touch, *s_touch_d;
     // 0.3.1
-    const char *s_aspect, *s_aspect_d, *a43, *a169, *usb_drive;
+    const char *s_aspect, *s_aspect_d, *a43, *a169, *usb_drive, *usb_drive2;
     // 0.4.1
     const char *s_controls, *s_controls_d, *c_press, *c_defaults, *c_choose, *c_none, *c_default, *c_custom;
+    // 102: pause "Disc" row of multi-disc games (.m3u playlists)
+    const char *s_disc, *disc_fmt, *disc_in;
 };
 
 inline const Text &text(Lang l) {
@@ -67,10 +69,11 @@ inline const Text &text(Lang l) {
         "Contador de FPS", "Mostra os quadros por segundo no canto da imagem do jogo.",
         "Tela de toque", "Desligada, tocar na tela do GamePad não faz nada (nem abre a pausa no jogo).",
         "Formato da imagem", "4:3 é o formato do Saturn. 16:9 estica a imagem para ocupar a tela inteira (tudo fica mais largo).",
-        "4:3", "16:9 (esticado)", "Pendrive USB",
+        "4:3", "16:9 (esticado)", "Pendrive USB", "Pendrive USB 2",
         "Controle",
         "Escolha o botão do Wii U de cada botão do Saturn, no GamePad e no Pro Controller. O direcional e o analógico não mudam.",
-        "Aperte o botão do Wii U para o %s do Saturn  (- cancela)", "Restaurar o padrão", "Escolher", "nenhum", "Padrão", "Personalizado"};
+        "Aperte o botão do Wii U para o %s do Saturn  (- cancela)", "Restaurar o padrão", "Escolher", "nenhum", "Padrão", "Personalizado",
+        "Disco", "Disco %d de %d", "(inserido)"};
     static const Text en{
         "Sega Saturn emulator for Wii U", "Games", "Settings", "Play", "View", "Exit", "Back",
         "Change", "Open", "Use this folder", "Parent folder",
@@ -107,10 +110,11 @@ inline const Text &text(Lang l) {
         "FPS counter", "Shows the frames per second in a corner of the game picture.",
         "Touch screen", "When off, touching the GamePad screen does nothing (it does not open the pause in a game).",
         "Picture shape", "4:3 is the Saturn's shape. 16:9 stretches the picture over the whole screen (everything looks wider).",
-        "4:3", "16:9 (stretched)", "USB drive",
+        "4:3", "16:9 (stretched)", "USB drive", "USB drive 2",
         "Controller",
         "Choose the Wii U button for each Saturn button, on the GamePad and the Pro Controller. The D-pad and the stick do not change.",
-        "Press the Wii U button for the Saturn %s  (- cancels)", "Restore the defaults", "Choose", "none", "Default", "Custom"};
+        "Press the Wii U button for the Saturn %s  (- cancels)", "Restore the defaults", "Choose", "none", "Default", "Custom",
+        "Disc", "Disc %d of %d", "(inserted)"};
     return l == Lang::Pt ? pt : en;
 }
 

@@ -511,8 +511,10 @@ void YabauseDeInit(void) {
    SH1Dram = NULL;
    if (SH1MpegRom) T2MemoryDeInit(SH1MpegRom);
    SH1MpegRom = NULL;
+   MGX_STOP_STEP("core.stop.memory"); /* 0.5.1: finer steps (round 103) */
 
    CartDeInit();
+   MGX_STOP_STEP("core.stop.cart");
    Cs2DeInit();
    MGX_STOP_STEP("core.stop.cd");
    ScuDeInit();
@@ -968,7 +970,11 @@ int YabauseEmulate(void) {
 #ifndef USE_SCSP2
    M68KSync();
 #ifdef MERCURYGX2_SOUND_CORE
+#ifdef MERCURYGX2_SOUND_DEPTH64
+   { extern void MgxSoundSyncFrameEnd(void); MgxSoundSyncFrameEnd(); } /* the same, its wait logged as "frame end" */
+#else
    MgxSoundSync(); /* no sound work crosses a frame boundary (menu, HOME, video) */
+#endif
 #endif
 #endif
 

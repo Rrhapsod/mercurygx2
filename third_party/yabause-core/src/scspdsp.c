@@ -221,6 +221,86 @@ static void mgx_dsp_step(struct ScspDsp *dsp, int step, u8 *sound_ram)
    if (f & MF_ADRL) dsp->adrs_reg = (shft0 & shft1) ? (u16)((shifter >> 12) & 0xFFF) : (u16)((inputs >> 16) & 0xFFF);
 }
 #endif
+#ifdef MERCURYGX2_SCSP_DSP_FAST
+/* 111: the live steps of one sample in one function, with the registers
+ * carried between steps (INPUTS, SFT_REG/ACC, FRC_REG, Y_REG, ADRS_REG,
+ * MRD value and the pending RAM access) in locals and stored back once.
+ * Same operations in the same order as mgx_dsp_step; Burning Rangers spent
+ * more of its sound time in the per-step calls and state loads/stores than
+ * in the 68000. */
+static void mgx_dsp_run(struct ScspDsp *dsp, u8 *sound_ram)
+{
+   u16 *ram = (u16 *)sound_ram;
+   const u32 mdec = dsp->mdec_ct, rbmask = (0x2000u << dsp->rbl) - 1, rbbase = (u32)dsp->rbp << 12;
+   s32 inputs = dsp->inputs, acc = dsp->acc, y_reg = dsp->y_reg;
+   u16 frc_reg = dsp->frc_reg, adrs_reg = dsp->adrs_reg, write_data = dsp->write_data;
+   u32 mrd_value = dsp->mrd_value, io_addr = dsp->io_addr;
+   int need_read = dsp->need_read, need_write = dsp->need_write;
+   int i;
+   for (i = 0; i < mgx_dsp_steps; ++i)
+   {
+      const struct MgxDspStep *d = &mgx_dsp_dec[mgx_dsp_live[i]];
+      const u32 f = d->flags;
+      const unsigned shft0 = (f & MF_SHFT0) != 0, shft1 = (f & MF_SHFT1) != 0;
+      const unsigned ira = d->ira, ysel = d->ysel;
+      s32 shifter, temp, x;
+      u16 y, addr;
+
+      if (ira & 0x20) {
+         if (ira & 0x10) { if (!(ira & 0xE)) inputs = (s32)((u32)(s32)dsp->exts[ira & 1] << 8); }
+         else inputs = (s32)((u32)mgx_sx((u32)dsp->mixs[ira & 0xF], 20) << 4);
+      } else inputs = dsp->mems[ira & 0x1F];
+
+      if (ysel == 0) y = frc_reg;
+      else if (ysel == 1) y = dsp->coef[d->cra];
+      else if (ysel == 2) y = (u16)((y_reg >> 11) & 0x1FFF);
+      else y = (u16)((y_reg >> 4) & 0xFFF);
+
+      if (f & MF_YRL) y_reg = inputs & 0xFFFFFF;
+
+      shifter = (s32)((u32)mgx_sx((u32)acc, 26) << (shft0 ^ shft1));
+      if (!shft1) { if (shifter > 0x7FFFFF) shifter = 0x7FFFFF; else if (shifter < -0x800000) shifter = 0x800000; }
+      shifter = mgx_sx((u32)shifter, 24);
+
+      if (f & MF_FRCL) frc_reg = (shft0 & shft1) ? (u16)(shifter & 0xFFF) : (u16)((shifter >> 11) & 0x1FFF);
+
+      temp = dsp->temp[(d->tra + mdec) & 0x7F];
+      x = (f & MF_XSEL) ? inputs : temp;
+      {  const u32 product = (u32)(((s64)mgx_sx(y, 13) * x) >> 12);
+         u32 sga = (f & MF_BSEL) ? (u32)acc : (u32)temp;
+         if (f & MF_NEGB) sga = 0u - sga;
+         if (f & MF_ZERO) sga = 0;
+         acc = (s32)((product + sga) & 0x3FFFFFF); }
+
+      if (f & MF_EWT) dsp->efreg[d->ewa] = (s16)(shifter >> 8);
+      if (f & MF_TWT) dsp->temp[(d->twa + mdec) & 0x7F] = shifter;
+      if (f & MF_IWT) dsp->mems[d->iwa] = (s32)mrd_value;
+
+      if (need_read) {
+         const u16 t = ram[io_addr & 0x3FFFF];
+         mrd_value = (need_read == 2) ? (u32)((s32)(s16)t << 8) : mgx_dspfloat_to_int(t);
+         need_read = 0;
+      } else if (need_write) {
+         if (!(io_addr & 0x40000)) ram[io_addr & 0x3FFFF] = write_data;
+         need_write = 0;
+      }
+
+      addr = (u16)dsp->madrs[d->masa];
+      addr = (u16)(addr + ((f & MF_NXADDR) ? 1 : 0));
+      if (f & MF_ADRGB) addr = (u16)(addr + mgx_sx(adrs_reg, 12));
+      if (!(f & MF_TABLE)) { addr = (u16)(addr + mdec); addr &= (u16)rbmask; }
+      io_addr = ((u32)addr + rbbase) & 0x7FFFF;
+      if (f & MF_MRT) need_read = (f & MF_NOFL) ? 2 : 1;
+      if (f & MF_MWT) { need_write = 1; write_data = (f & MF_NOFL) ? (u16)(shifter >> 8) : (u16)mgx_int_to_dspfloat((u32)shifter); }
+
+      if (f & MF_ADRL) adrs_reg = (shft0 & shft1) ? (u16)((shifter >> 12) & 0xFFF) : (u16)((inputs >> 16) & 0xFFF);
+   }
+   dsp->inputs = inputs; dsp->acc = acc; dsp->y_reg = y_reg;
+   dsp->frc_reg = frc_reg; dsp->adrs_reg = adrs_reg; dsp->write_data = write_data;
+   dsp->mrd_value = mrd_value; dsp->io_addr = io_addr;
+   dsp->need_read = need_read; dsp->need_write = need_write;
+}
+#endif
 
 void ScspDspExec(struct ScspDsp* dsp, int addr, u8 * sound_ram)
 {
@@ -965,7 +1045,9 @@ void scsp_dsp_int_exec()
 {
    int i;
 
-#ifdef MERCURYGX2_SCSP_DSP
+#if defined(MERCURYGX2_SCSP_DSP) && defined(MERCURYGX2_SCSP_DSP_FAST)
+   mgx_dsp_run(&scsp_dsp, SoundRam);
+#elif defined(MERCURYGX2_SCSP_DSP)
    for (i = 0; i < mgx_dsp_steps; i++)
       mgx_dsp_step(&scsp_dsp, mgx_dsp_live[i], SoundRam);
 #else
@@ -978,6 +1060,22 @@ void scsp_dsp_int_exec()
    for (i = 0; i < 16; i++)
       scsp_dsp.mixs[i] = 0;
 }
+
+#ifdef MERCURYGX2_SCSP_DSP_FAST
+/* 111: one output sample for mgx_scsp_effects without the dsp_inf calls:
+ * the same set_mixs (nonzero inputs only), set_rbl_rbp, set_exts, exec and
+ * get_effect_out 0..17 as the calls it replaces. */
+void mgx_dsp_fast_sample(const s32 *mix0, unsigned stride, u32 rbl, u32 rbp, u32 extl, u32 extr, s32 *ef)
+{
+   unsigned i;
+   for (i = 0; i < 16; ++i) { const s32 v = mix0[i * stride]; if (v) scsp_dsp.mixs[i] += (u32)v << 4; }
+   scsp_dsp.rbl = (int)rbl; scsp_dsp.rbp = (int)rbp;
+   scsp_dsp.exts[0] = (s16)extl; scsp_dsp.exts[1] = (s16)extr;
+   scsp_dsp_int_exec();
+   for (i = 0; i < 16; ++i) ef[i] = scsp_dsp.efreg[i];
+   ef[16] = scsp_dsp.exts[0]; ef[17] = scsp_dsp.exts[1];
+}
+#endif
 
 void scsp_dsp_int_init()
 {

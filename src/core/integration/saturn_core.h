@@ -74,6 +74,28 @@ void mercury_saturn_stop(void);
  * wrote to the backup RAM. flush returns 1 written, 0 nothing to do, -1 error. */
 void mercury_saturn_set_backup_path(const char *path);
 int mercury_saturn_flush_backup(void);
+#ifdef MERCURYGX2_SAVE_PER_GAME
+/* 102: a game's own backup RAM file starts as a byte copy of the shared one
+ * (seed). Nothing is done when path (or its .tmp) exists or seed is missing
+ * (the core then formats the memory). 1 copied, 0 nothing to do, -1 error.
+ * The seed file is only read. */
+int mercury_saturn_seed_backup(const char *path, const char *seed);
+#endif
+#ifdef MERCURYGX2_BACKUP_CART
+/* 102: 4 Mbit backup RAM cartridge (Yabause CART_BACKUPRAM4MBIT, raw 1 MiB
+ * file, data on odd bytes) for games that run without a RAM cartridge. Set
+ * before start (NULL/"" = no cartridge). Formatted when the file is missing;
+ * written by flush/stop (temporary file + rename) when its contents changed. */
+void mercury_saturn_set_cart_backup_path(const char *path);
+#endif
+#ifdef MERCURYGX2_DISC_M3U
+/* 102: disc change, owner thread between frames: open the lid (the CD block
+ * reports the tray open), then insert another image (lid closed, disc
+ * changed). change_disc returns 0, or -1 when the image cannot be opened
+ * (the drive is then empty). */
+int mercury_saturn_tray_open(void);
+int mercury_saturn_change_disc(const char *path);
+#endif
 #ifdef MERCURYGX2_PAUSE_DUMP
 /* 81: VDP1 registers, RAM and front framebuffer at a pause (diagnosis) */
 int mercury_saturn_dump_vdp1(const char *path);

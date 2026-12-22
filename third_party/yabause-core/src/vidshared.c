@@ -608,14 +608,14 @@ fixed32 Vdp2ReadCoefficientMode0_2FP(vdp2rotationparameterfp_struct *parameter, 
    if (parameter->coefdatasize == 2)
    {
       addr &= 0x7FFFE;
-      i = T1ReadWord(ram, addr);
+      i = MGX_COEF_W(parameter, ram, addr);
       parameter->msb = (i >> 15) & 0x1;
       return (signed) ((i & 0x7FFF) | (i & 0x4000 ? 0xFFFFC000 : 0x00000000)) * 64;
    }
    else
    {
       addr &= 0x7FFFC;
-      i = T1ReadLong(ram, addr);
+      i = MGX_COEF_L(parameter, ram, addr);
       parameter->linescreen = (i >> 24) & 0x7F;
       parameter->msb = (i >> 31) & 0x1;
       return (signed) ((i & 0x00FFFFFF) | (i & 0x00800000 ? 0xFF800000 : 0x00000000));

@@ -25,6 +25,15 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 #include "musashi/m68k.h"
 #include "m68kcore.h"
 #include "musashi/m68kcpu.h"
+#ifdef MERCURYGX2_M68K_FAST_MEM
+/* 111: this file defines the out-of-line accessors the fast path falls back to */
+#undef m68k_read_memory_8
+#undef m68k_read_memory_16
+#undef m68k_read_memory_32
+#undef m68k_write_memory_8
+#undef m68k_write_memory_16
+#undef m68k_write_memory_32
+#endif
 
 struct ReadWriteFuncs
 {

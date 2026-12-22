@@ -489,6 +489,9 @@ struct QueuedDma
    int num_written;
    int dsp_bus;
 }scu_dma_queue[16] = { 0 };
+#ifdef MERCURYGX2_SCU_DMA_DIRECT
+const volatile int *const mgx_scu_slot0_status = &scu_dma_queue[0].status; /* memory.c bus-wait wrappers */
+#endif
 
 int get_write_add_value(u32 reg_val)
 {
@@ -527,8 +530,25 @@ int scu_active_dma_exists()
    return 0;
 }
 
+#if defined(MERCURYGX2_SCU_BUS_WAIT) || defined(MERCURYGX2_SCU_CBUS_HALT) || defined(MERCURYGX2_SCU_DSP_SYNC)
+#define MGX_SCU_OWN_ACCESS 1
+static unsigned mgx_scu_dma_finishes; /* DMAs (and DSP DMAs) finished so far */
+static int mgx_scu_own_access;        /* the SCU itself (DSP, DMA) is accessing the buses */
+#endif
+#ifdef MGX_SCU_OWN_ACCESS
+static u32 scu_finish_slot0(void);
+#endif
+#ifdef MERCURYGX2_SCU_CBUS_HALT
+int ScuCBusHalt(void);
+extern void (*mgx_scu_halt_hook)(void);
+extern void (*mgx_scu_charge_hook)(u32 cycles);
+extern unsigned long long mgx_scu_cbus_now;
+#endif
 void dma_finish(struct QueuedDma * dma)
 {
+#ifdef MGX_SCU_OWN_ACCESS
+   ++mgx_scu_dma_finishes;
+#endif
    memset(dma, 0, sizeof(struct QueuedDma));
 
    dma->status = DMA_FINISHED;
@@ -541,6 +561,34 @@ void dma_finish(struct QueuedDma * dma)
          scu_dma_queue[0].status = DMA_ACTIVE;
    }
 }
+
+#ifdef MERCURYGX2_SCU_DSTA_LEVELS
+/* MercuryGX2 round 99: DSTA level bits as Mednafen (ss/scu.inc, read of
+ * 0x7C): bit 4/8/12 is set while a level 0/1/2 DMA is started and not yet
+ * finished, bit 16 when level 0 runs together with level 1 or 2, bit 17 when
+ * levels 1 and 2 both run. Yabause set the level bit only when the DMA became
+ * active at its start; a DMA that waited in the queue behind another one and
+ * was activated later by dma_finish ran with the bit clear. Fighters
+ * Megamix polls DSTA & 0x10030 after starting the 16 KiB CD data DMA of its
+ * intro video, saw it clear, ended the CD transfer early and decoded the
+ * rest of each 8-sector block from garbage. The other DSTA bits (DSP, bus
+ * access) stay as Yabause keeps them. */
+u32 scu_dsta_read(void)
+{
+   u32 v = ScuRegs->DSTA & ~0x31110u, run = 0;
+   int i;
+   for (i = 0; i < 16; i++)
+   {
+      const struct QueuedDma *q = &scu_dma_queue[i];
+      if (!q->is_dsp && q->level < 3 && (q->status == DMA_QUEUED || q->status == DMA_ACTIVE))
+         run |= 1u << q->level;
+   }
+   v |= ((run & 1) << 4) | ((run & 2) << 7) | ((run & 4) << 10);
+   if ((run & 1) && (run & 6)) v |= 1u << 16;
+   if ((run & 6) == 6) v |= 1u << 17;
+   return v;
+}
+#endif
 
 void dma_finished(struct QueuedDma * dma)
 {
@@ -1037,11 +1085,64 @@ void scu_enqueue_dma(struct QueuedDma *dma,
 #ifdef MERCURYGX2_PROBE_PC_TRACE
 extern void mgx_probe_dma(int kind, u32 src, u32 dst, u32 count, u32 mode);
 #endif
+#ifdef MERCURYGX2_SCU_DMA_BUS_CHECK
+/* 108: the SCU reaches only the A-bus (0x02000000-0x058FFFFF), the B-bus
+ * (0x05A00000-0x05FBFFFF) and the CPU bus work RAM (0x06000000 up), and a
+ * transfer moves data from one bus to another. A start with a source or
+ * destination elsewhere (BIOS, SMPC, low work RAM, SCU registers) or both on
+ * the same bus transfers nothing and raises the illegal DMA interrupt
+ * (Mednafen ss/scu.inc AddressToBus, StartDMATransfer). An indirect start
+ * whose table has no bus, or whose first entry is illegal, does nothing
+ * (NextIndirect). Deep Fear's movie player starts a level 0 DMA from address
+ * 0 to VDP1 RAM: Yabause copied the BIOS reset vectors over the first VDP1
+ * command, which then called into an END, and the movies stayed black. */
+static int ScuDmaBus(u32 a)
+{
+   a &= 0x07FFFFFF;
+   if (a >= 0x02000000 && a <= 0x058FFFFF) return 0;
+   if (a >= 0x05A00000 && a <= 0x05FBFFFF) return 1;
+   if (a >= 0x06000000) return 2;
+   return -1;
+}
+static int ScuDmaIllegal(u32 read, u32 write)
+{
+   const int rb = ScuDmaBus(read), wb = ScuDmaBus(write);
+   return rb < 0 || wb < 0 || rb == wb;
+}
+/* 1: the start transfers nothing (the illegal interrupt is already sent) */
+static int ScuDmaStartRefused(u32 read, u32 write, u32 mode)
+{
+   if (mode & 0x1000000)
+   {
+      if (ScuDmaBus(write) < 0) return 1;
+      return ScuDmaIllegal(MappedMemoryReadLongNocache(MSH2, write + 8) & 0x07FFFFFF, MappedMemoryReadLongNocache(MSH2, write + 4));
+   }
+   if (ScuDmaIllegal(read, write))
+   {
+      ScuSendDMAIllegal();
+      return 1;
+   }
+   return 0;
+}
+#endif
 void scu_insert_dma(u32 read_reg, u32 write_reg, u32 count_reg, u32 add_reg, u32 mode_reg, int level)
 {
    int i = 0;
+#ifdef MERCURYGX2_SCSP_KEYLOG
+   { /* diagnosis (round 105): MGX_DMA_LOG=<frame>: SCU DMA starts from that frame on */
+     extern unsigned long long mercury_saturn_frames(void); static long from = -2;
+     if (from == -2) { const char *e = getenv("MGX_DMA_LOG"); from = e ? atol(e) : -1; }
+     if (from >= 0 && (long)mercury_saturn_frames() >= from)
+        fprintf(stderr, "SCUDMA f=%llu level=%d read=%08x write=%08x count=%08x add=%08x mode=%08x msh2=%08x\n", mercury_saturn_frames(), level,
+           (unsigned)read_reg, (unsigned)write_reg, (unsigned)count_reg, (unsigned)add_reg, (unsigned)mode_reg, (unsigned)MSH2->regs.PC);
+   }
+#endif
 #ifdef MERCURYGX2_PROBE_PC_TRACE
    mgx_probe_dma(3 + level, read_reg, write_reg, count_reg, (add_reg << 8) | (mode_reg & 0xff));
+#endif
+#ifdef MERCURYGX2_SCU_DMA_BUS_CHECK
+   if (ScuDmaStartRefused(read_reg, write_reg, mode_reg))
+      return;
 #endif
    for (i = 0; i < 16; i++)
    {
@@ -1053,6 +1154,22 @@ void scu_insert_dma(u32 read_reg, u32 write_reg, u32 count_reg, u32 add_reg, u32
    }
 
    scu_sort_dma();
+#ifdef MERCURYGX2_SCU_CBUS_HALT
+   if (ScuCBusHalt() && !mgx_scu_own_access)
+   {
+      if ((scu_dma_queue[0].write_address & 0x0FFFFFFF) < 0x06000000)
+      {
+         /* it only reads the CPU bus: the SH-2s are halted until it ends, so
+            it ends before the next instruction; its time goes to the CPU */
+         const u32 n = scu_finish_slot0();
+         ++mgx_scu_cbus_now;
+         if (mgx_scu_charge_hook)
+            mgx_scu_charge_hook(n);
+      }
+      else if (mgx_scu_halt_hook)
+         mgx_scu_halt_hook(); /* it writes work RAM: run by time, the SH-2 stops at the end of its block */
+   }
+#endif
 }
 
 void adjust_ra0_wa0(struct QueuedDma * dma)
@@ -1473,11 +1590,30 @@ void scu_dma_tick(struct QueuedDma * dma)
  * MappedMemory*Nocache uses for areas 0, 1 and 5. Stops before anything
  * else (A-bus read wait, other areas) and at the end of the count, where
  * check_dma_finished runs as before. Returns the ticks done. */
+#ifdef MERCURYGX2_SCU_DMA_DIRECT
+/* Round 112: the write handler behind the bus-wait wrapper, used while the
+ * wrapper's ScuBusWait would return at once (the SCU's own access, or this
+ * active non-DSP DMA on the CPU bus: ScuCBusHalt), cached per 64 KiB page. */
+extern writewordfunc MgxBwInnerWriteWord(SH2_struct *sh, u32 a);
+#define MGX_DMA_WW(sh, w, v) do { \
+      if (mgx_scu_own_access || scu_dma_on_cbus(dma)) { \
+         if (((w) >> 16) != ww_page) { ww_page = (w) >> 16; ww_func = MgxBwInnerWriteWord((sh), (w)); } \
+         ww_func((sh), (w), (v)); \
+      } else (sh)->WriteWordList[((w) >> 16) & 0xFFF]((sh), (w), (v)); \
+   } while (0)
+static int scu_dma_on_cbus(const struct QueuedDma *q);
+#else
+#define MGX_DMA_WW(sh, w, v) (sh)->WriteWordList[((w) >> 16) & 0xFFF]((sh), (w), (v))
+#endif
 static u32 scu_dma_fast_b(struct QueuedDma *dma, u32 left)
 {
    SH2_struct *sh = MSH2;
    const u32 step = dma->add_setting ? (1u << dma->add_setting) : 0;
    u32 done = 0;
+#ifdef MERCURYGX2_SCU_DMA_DIRECT
+   u32 ww_page = 0xFFFFFFFFu;
+   writewordfunc ww_func = NULL;
+#endif
    if (dma->is_dsp || dma->bus_type != DMA_TRANSFER_CPU_TO_B || dma->count_mod_4 != 0)
       return 0;
    while (done < left && dma->count)
@@ -1489,13 +1625,13 @@ static u32 scu_dma_fast_b(struct QueuedDma *dma, u32 left)
          const u32 r = dma->read_address, ra = r >> 29;
          if ((r & 0xff00000) == 0x05800000 || !(ra == 0 || ra == 1 || ra == 5)) break;
          dma->buffer = sh->ReadLongList[(r >> 16) & 0xFFF](sh, r);
-         sh->WriteWordList[(w >> 16) & 0xFFF](sh, w, (u16)(dma->buffer >> 16));
+         MGX_DMA_WW(sh, w, (u16)(dma->buffer >> 16));
          dma->second_word = 1;
       }
       else
       {
          if ((dma->read_address & 0xff00000) == 0x05800000) break; /* tick would wait */
-         sh->WriteWordList[(w >> 16) & 0xFFF](sh, w, (u16)(dma->buffer & 0xffff));
+         MGX_DMA_WW(sh, w, (u16)(dma->buffer & 0xffff));
          dma->read_address += dma->read_add;
          dma->second_word = 0;
       }
@@ -1512,7 +1648,6 @@ static u32 scu_dma_fast_b(struct QueuedDma *dma, u32 left)
 void scu_dma_tick_all(u32 cycles)
 {
    int i = 0;
-
 #ifdef MERCURYGX2_SCU_DMA_FAST
    while (i < (int)cycles)
    {
@@ -1541,8 +1676,98 @@ void scu_dma_tick_all(u32 cycles)
    }
 }
 
+#ifdef MERCURYGX2_SCU_BUS_WAIT
+/* MercuryGX2 round 99: an SH-2 access to the A-bus (0x02000000-0x058FFFFF)
+ * or the B-bus (0x05A00000-0x05FBFFFF) while an SCU DMA runs waits for the
+ * bus: the running DMA finishes first, as Mednafen does (ss/scu.inc,
+ * CheckForceDMAFinish in SCU_FromSH2_BusRW_DB). memory.c installs this
+ * check in front of those areas of both SH-2 maps. Accesses made by the SCU
+ * itself (DMA ticks, the DSP and its DMA, inside ScuExec) do not wait. Only
+ * the DMA in slot 0 is finished, as Mednafen finishes one level; a DMA queued
+ * behind it starts and runs by time as before.
+ * Fighters Megamix starts a 16 KiB DMA from the CD data port, clears its
+ * cache for the destination and sends the CD "end data transfer" command:
+ * on the Saturn that command write waits for the DMA, in Yabause it ended
+ * the transfer with 2420 bytes still unread, and the intro video decoded
+ * the rest of each 8-sector block from garbage. */
+unsigned long long mgx_scu_bus_waits;
+void ScuBusWait(void)
+{
+   if (scu_dma_queue[0].status != DMA_ACTIVE || scu_dma_queue[0].is_dsp || mgx_scu_own_access)
+      return;
+#ifdef MERCURYGX2_SCU_CBUS_HALT
+   /* a DMA on the CPU bus halts the SH-2s instead (ScuCBusHalt); the one
+      left active here writes work RAM, which can hold the generated code
+      being executed, so it is not run inside an SH-2 access */
+   if (ScuCBusHalt())
+      return;
+#endif
+   ++mgx_scu_bus_waits;
+   scu_finish_slot0();
+}
+#endif
+#ifdef MGX_SCU_OWN_ACCESS
+/* Runs the DMA in slot 0 to its end (the SCU's own accesses); returns the
+ * cycles it took, one per tick as in ScuExec. */
+static u32 scu_finish_slot0(void)
+{
+   unsigned f;
+   u32 guard = 0;
+   mgx_scu_own_access = 1;
+   f = mgx_scu_dma_finishes;
+   while (scu_dma_queue[0].status == DMA_ACTIVE && f == mgx_scu_dma_finishes && guard < 0x400000)
+   {
+#ifdef MERCURYGX2_SCU_DMA_FAST
+      u32 k = scu_dma_fast_b(&scu_dma_queue[0], 0x400000 - guard);
+      if (k) {guard += k;continue;}
+#endif
+      scu_dma_tick(&scu_dma_queue[0]);
+      ++guard;
+   }
+   mgx_scu_own_access = 0;
+   return guard;
+}
+#endif
+
+#ifdef MERCURYGX2_SCU_CBUS_HALT
+/* MercuryGX2 round 99: while the running SCU DMA reads or writes the CPU bus
+ * (high work RAM, 0x06000000 and up), both SH-2s are halted until it ends,
+ * as Mednafen does (ss/scu.inc RecalcDMAHalt: WriteBus == 2 or a C-bus read
+ * sets SH7095_SetExtHalt on both CPUs). Since no SH-2 instruction runs
+ * before such a DMA ends, a DMA that only reads the CPU bus is run to its end
+ * by the SH-2 write that starts it (scu_insert_dma), its cycles charged to
+ * that CPU (mgx_scu_charge_hook). One that writes work RAM is not run inside
+ * an SH-2 access (work RAM can hold the generated code being executed): the
+ * SH-2 core asks ScuCBusHalt() at the start of each slice and skips the
+ * slice while it returns 1, the DMA runs by time in ScuExec as before, and
+ * mgx_scu_halt_hook ends the starting SH-2's slice at the end of its block.
+ * Marvel Super Heroes vs. Street Fighter builds each 16x16 sprite tile in a
+ * work RAM buffer that overlaps the previous one by all but 8 bytes and
+ * starts a 128-byte DMA of it to VDP1 RAM; in Yabause the DMA advanced only
+ * after the SH-2 slice, the CPU had already written the next tile over the
+ * buffer, and Zangief's chest tiles reached VDP1 RAM half empty (dark bars).
+ * Fighters Megamix's CD data DMA to work RAM ended after the game had sent
+ * "end data transfer" (see ScuBusWait). */
+unsigned long long mgx_scu_cbus_halts, mgx_scu_cbus_now;
+void (*mgx_scu_halt_hook)(void);
+void (*mgx_scu_charge_hook)(u32 cycles);
+static int scu_dma_on_cbus(const struct QueuedDma *q)
+{
+   return ((q->read_address & 0x0FFFFFFF) >= 0x06000000) || ((q->write_address & 0x0FFFFFFF) >= 0x06000000);
+}
+int ScuCBusHalt(void)
+{
+   return scu_dma_queue[0].status == DMA_ACTIVE && !scu_dma_queue[0].is_dsp && scu_dma_on_cbus(&scu_dma_queue[0]);
+}
+#endif
+
 static void FASTCALL ScuDMA(scudmainfo_struct *dmainfo) {
    u8 ReadAdd, WriteAdd;
+
+#ifdef MERCURYGX2_SCU_DMA_BUS_CHECK
+   if (ScuDmaStartRefused(dmainfo->ReadAddress, dmainfo->WriteAddress, dmainfo->ModeAddressUpdate))
+      return;
+#endif
 
    if (dmainfo->AddValue & 0x100)
       ReadAdd = 4;
@@ -2515,16 +2740,95 @@ static int scu_dsp_idle_dma(u32 *timing, int *dma_cycles) {
    return 1;
 }
 #endif
+#ifdef MERCURYGX2_SCU_DSP_LOOP_EXACT
+/* MercuryGX2 round 102: LPS and BTM as Mednafen runs them (ss/scu_dsp_misc.c,
+ * DSP_InstrPre in scu_dsp_common.inc). LPS takes one cycle and the next
+ * instruction then runs LOP+1 times, one cycle each; every pass decrements
+ * LOP modulo 0x1000, so LOP leaves the loop as 0xFFF. BTM decrements LOP the
+ * same way whether or not it branches. Yabause branched from the looped
+ * instruction back to the LPS, two cycles per pass, and stopped LOP at 0.
+ * Pandemonium's DSP program is a clock made of LPS delay loops (16 x 4096
+ * NOPs per tick, the count DMAd to work RAM): it ran at half speed and the
+ * game, timed by it, at half speed too (menu highlight). The looped
+ * instruction is kept in mgx_dsp_looped: 1 = looping, 2 = looping and run
+ * at least once. A looped NOP or MOV SImm,CTn leaves the same state on every
+ * pass, so after the first one the rest of the passes are counted at once
+ * (LOP, T0, PC), as long as no SCU DMA needs a tick per instruction. */
+static u8 mgx_dsp_lps_next, mgx_dsp_looped, mgx_dsp_loop_last;
+static INLINE int mgx_dsp_loop_pure(u32 ins) {
+   if (ins >> 14) return 0; /* other ALU op, X-bus or Y-bus move, or not an operation */
+   switch ((ins >> 12) & 3) {
+      case 0: return 1; /* D1 NOP */
+      case 1: return ((ins >> 8) & 0xC) == 0xC; /* MOV SImm,CT0..CT3 */
+      default: return 0;
+   }
+}
+static INLINE void mgx_dsp_loop_reset(void) {mgx_dsp_lps_next = mgx_dsp_looped = mgx_dsp_loop_last = 0;}
+#endif
 #ifdef MERCURYGX2_DSP_PROFILE
 /* Test-only (PPC replay): executed instructions and slice entries per DSP PC. */
 unsigned long long mgx_dsp_pc_hist[256], mgx_dsp_entry_hist[256];
 #endif
+#ifdef MGX_SCU_OWN_ACCESS
+static void ScuExecInner(u32 cycles);
 void ScuExec(u32 cycles) {
+   const int own = mgx_scu_own_access;
+   mgx_scu_own_access = 1;
+   ScuExecInner(cycles);
+   mgx_scu_own_access = own;
+}
+#ifdef MERCURYGX2_SCU_DSP_SYNC
+/* MercuryGX2 round 99: an SH-2 access to the DSP ports (PPAF, PPD, PDA, PDD)
+ * first runs the DSP up to the SH-2's place in the current slice, as
+ * Mednafen does (ss/scu.inc: SCU_UpdateDSP(SH7095_mem_timestamp) on the
+ * program control port; its DSP otherwise advances every 32 cycles). In
+ * Yabause the DSP ran only after both SH-2 slices, up to a slice behind the
+ * SH-2 that starts, stops and feeds it. ScuExec then runs the DSP for the
+ * rest of the slice; the DMAs keep their place (ticked at the slice end).
+ * mgx_sh2_pos_hook (the SH-2 core) gives the running SH-2's cycles in its
+ * slice, 0 outside a slice. Marvel Super Heroes vs. Street Fighter: its DSP
+ * output loop, stopped and restarted by the SH-2, overran onto the VDP1
+ * queue pointer 060cbc34 when the SH-2 timing moved (rounds 79/85, 99). */
+u32 (*mgx_sh2_pos_hook)(void);
+unsigned long long mgx_dsp_syncs, mgx_dsp_sync_ticks;
+static u32 mgx_dsp_sync_done; /* DSP ticks (half SH-2 cycles) already run in this slice */
+static void ScuExecBody(u32 timing, int scu_dma_cycles, int real_timing);
+static void ScuExecInner(u32 cycles) {
+   const u32 t = cycles / 2;
+   const u32 rest = mgx_dsp_sync_done < t ? t - mgx_dsp_sync_done : 0;
+   mgx_dsp_sync_done = 0;
+   ScuExecBody(rest, (int)cycles, 1);
+}
+static void ScuDspSync(void) {
+   u32 t;
+   if (!mgx_sh2_pos_hook || mgx_scu_own_access)
+      return; /* a stopped DSP is caught up too: started now, it runs from here */
+   t = mgx_sh2_pos_hook() / 2;
+   if (t <= mgx_dsp_sync_done)
+      return;
+   ++mgx_dsp_syncs;
+   mgx_dsp_sync_ticks += t - mgx_dsp_sync_done;
+   mgx_scu_own_access = 1;
+   ScuExecBody(t - mgx_dsp_sync_done, 0, 0); /* the DSP only, no DMA ticks */
+   mgx_scu_own_access = 0;
+   mgx_dsp_sync_done = t;
+}
+static void ScuExecBody(u32 timing, int scu_dma_cycles, int real_timing) {
+   int i;
+   ++mgx_scu_counts[2];
+#else
+static void ScuExecInner(u32 cycles) {
+#endif
+#else
+void ScuExec(u32 cycles) {
+#endif
+#ifndef MERCURYGX2_SCU_DSP_SYNC
    int i;
    u32 timing = cycles / 2;
    ++mgx_scu_counts[2];
    int scu_dma_cycles = cycles;
    int real_timing = 1;
+#endif
 
 #ifdef HAVE_PLAY_JIT
    if (yabsys.use_scu_dsp_jit)
@@ -2551,10 +2855,35 @@ void ScuExec(u32 cycles) {
           * test that here and skip the call for every other instruction. */
          {
             const u32 at = ScuDsp->ProgramRam[ScuDsp->PC];
+#ifdef MERCURYGX2_SCU_DSP_LOOP_EXACT
+            if (!mgx_dsp_looped && !mgx_dsp_lps_next) /* the folds step NOP/JMP without LPS */
+#endif
+            {
             if ((at == 0 || (at & 0xFFFFFF00) == 0xD0000000) && scu_dsp_idle(&timing)) break;
 #ifdef MERCURYGX2_DSP_IDLE_DMA
-            if ((at == 0 || (at & 0xFFFFFF00) == 0xD0000000) && scu_dsp_idle_dma(&timing, &scu_dma_cycles)) continue; /* rest folds next pass */
+            if (real_timing && (at == 0 || (at & 0xFFFFFF00) == 0xD0000000) && scu_dsp_idle_dma(&timing, &scu_dma_cycles)) continue; /* rest folds next pass */
 #endif
+            }
+         }
+#endif
+#ifdef MERCURYGX2_SCU_DSP_LOOP_EXACT
+         /* passes of a looped NOP / MOV SImm,CTn after the first, at once */
+         if (mgx_dsp_looped == 2 && ScuDsp->jmpaddr == 0xFFFFFFFF && !ScuBP->numcodebreakpoints
+             && !(real_timing && scu_dma_queue[0].status == DMA_ACTIVE)
+             && mgx_dsp_loop_pure(ScuDsp->ProgramRam[ScuDsp->PC])) {
+            const u32 left = (u32)ScuDsp->LOP + 1u; /* passes still to run */
+            const u32 k = left < timing ? left : timing;
+#ifdef MERCURYGX2_DSP_PROFILE
+            mgx_dsp_pc_hist[ScuDsp->PC] += k;
+#endif
+#ifdef MERCURYGX2_SCU_DSP_DMA_NOW
+            mgx_dsp_t0_tick(k);
+#endif
+            ScuDsp->LOP = (u16)((ScuDsp->LOP - k) & 0xFFF);
+            if (k == left) {mgx_dsp_loop_reset();ScuDsp->PC++;}
+            timing -= k;
+            mgx_scu_counts[0] += k;
+            continue;
          }
 #endif
 
@@ -2570,6 +2899,12 @@ void ScuExec(u32 cycles) {
          instruction = ScuDsp->ProgramRam[ScuDsp->PC];
 #ifdef MERCURYGX2_DSP_PROFILE
          ++mgx_dsp_pc_hist[ScuDsp->PC];
+#endif
+#ifdef MERCURYGX2_SCU_DSP_LOOP_EXACT
+         if (mgx_dsp_looped) { /* DSP_InstrPre: the last pass is the one that finds LOP 0 */
+            mgx_dsp_loop_last = ScuDsp->LOP == 0;
+            ScuDsp->LOP = (u16)((ScuDsp->LOP - 1) & 0xFFF);
+         }
 #endif
 #ifdef MERCURYGX2_SCU_DSP_DMA_NOW
          if (mgx_dsp_dma_now() && mgx_dsp_t0 && mgx_dsp_is_dma(instruction)) {
@@ -3064,6 +3399,18 @@ void ScuExec(u32 cycles) {
                      }
                      break;
                   case 0x0E: // Loop bottom Commands
+#ifdef MERCURYGX2_SCU_DSP_LOOP_EXACT
+                     if (instruction & 0x8000000)
+                        mgx_dsp_lps_next = 1; /* LPS: loop the next instruction */
+                     else { /* BTM */
+                        if (ScuDsp->LOP != 0) {
+                           ScuDsp->jmpaddr = ScuDsp->TOP;
+                           ScuDsp->delayed = 0;
+                        }
+                        ScuDsp->LOP = (u16)((ScuDsp->LOP - 1) & 0xFFF);
+                     }
+                     break;
+#endif
                      if (instruction & 0x8000000)
                      {
                         // LPS
@@ -3120,6 +3467,14 @@ void ScuExec(u32 cycles) {
         //dsp_trace_log("RX=%08X,RY=%08X,MUL=%16X\n", ScuDsp->RX, ScuDsp->RY, ScuDsp->MUL.all);
 
 
+#ifdef MERCURYGX2_SCU_DSP_LOOP_EXACT
+         if (mgx_dsp_looped) {
+            if (mgx_dsp_loop_last) mgx_dsp_loop_reset();
+            else {mgx_dsp_looped = 2;ScuDsp->PC--;} /* the same instruction again */
+         }
+         else if (mgx_dsp_lps_next) {mgx_dsp_lps_next = 0;mgx_dsp_looped = 1;}
+         if (!ScuDsp->ProgControlPort.part.EX) mgx_dsp_loop_reset(); /* END in the loop */
+#endif
          ScuDsp->PC++;
 
          // Handle delayed jumps
@@ -3743,6 +4098,9 @@ void ScuDspSetRegisters(scudspregs_struct *regs) {
 
       ScuDsp->ProgControlPort.all = regs->ProgControlPort.all;
       ScuDsp->PC = regs->ProgControlPort.part.P;
+#ifdef MERCURYGX2_SCU_DSP_LOOP_EXACT
+      mgx_dsp_loop_reset();
+#endif
       ScuDsp->TOP = regs->TOP;
       ScuDsp->LOP = regs->LOP;
       ScuDsp->jmpaddr = regs->jmpaddr;
@@ -3909,6 +4267,9 @@ void scu_dsp_int_set_program_control(u32 val)
    if (ScuDsp->ProgControlPort.part.LE) {
       // set pc
       ScuDsp->PC = (u8)ScuDsp->ProgControlPort.part.P;
+#ifdef MERCURYGX2_SCU_DSP_LOOP_EXACT
+      mgx_dsp_loop_reset(); /* Mednafen: a PC write refetches, not looped */
+#endif
       LOG("scu\t: DSP set pc = %02X\n", ScuDsp->PC);
    }
 }
@@ -3937,6 +4298,10 @@ void scu_dsp_init()
 
 u32 FASTCALL ScuReadLong(u32 addr) {
    addr &= 0xFF;
+#ifdef MERCURYGX2_SCU_DSP_SYNC
+   if ((addr & 0xF0) == 0x80)
+      ScuDspSync();
+#endif
    //LOG("Scu read %08X:%08X\n", addr);
    switch(addr) {
       case 0:
@@ -3958,7 +4323,11 @@ u32 FASTCALL ScuReadLong(u32 addr) {
       case 0x48:
          return ScuRegs->D2C;
       case 0x7C:
+#ifdef MERCURYGX2_SCU_DSTA_LEVELS
+         return scu_dsta_read();
+#else
          return ScuRegs->DSTA;
+#endif
       case 0x80: // DSP Program Control Port
          return scu_dsp_inf.get_program_control();
       case 0x8C: // DSP Data Ram Data Port
@@ -4002,6 +4371,10 @@ void FASTCALL ScuWriteWord(u32 addr, UNUSED u16 val) {
 
 void FASTCALL ScuWriteLong(u32 addr, u32 val) {
    addr &= 0xFF;
+#ifdef MERCURYGX2_SCU_DSP_SYNC
+   if ((addr & 0xF0) == 0x80)
+      ScuDspSync();
+#endif
 	//LOG("Scu write %08X:%08X\n", addr, val);
    switch(addr) {
       case 0:
@@ -4009,6 +4382,14 @@ void FASTCALL ScuWriteLong(u32 addr, u32 val) {
          break;
       case 4:
          ScuRegs->D0W = val;
+#ifdef MERCURYGX2_SCSP_KEYLOG
+         { extern unsigned long long mercury_saturn_frames(void); static long from = -2; /* diagnosis (round 105) */
+           if (from == -2) { const char *e = getenv("MGX_DMA_LOG"); from = e ? atol(e) : -1; }
+           if (from >= 0 && (long)mercury_saturn_frames() >= from)
+              fprintf(stderr, "SCUD0W f=%llu v=%08x pc=%08x pr=%08x r=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x\n", mercury_saturn_frames(), (unsigned)val, (unsigned)MSH2->regs.PC, (unsigned)MSH2->regs.PR,
+                 (unsigned)MSH2->regs.R[0],(unsigned)MSH2->regs.R[1],(unsigned)MSH2->regs.R[2],(unsigned)MSH2->regs.R[3],(unsigned)MSH2->regs.R[4],(unsigned)MSH2->regs.R[5],(unsigned)MSH2->regs.R[6],(unsigned)MSH2->regs.R[7]);
+           if (from >= 0 && (long)mercury_saturn_frames() >= from) { int k; fprintf(stderr, "SCUD0W stack r15=%08x:", (unsigned)MSH2->regs.R[15]); for (k = 0; k < 48; k++) fprintf(stderr, " %08x", (unsigned)MappedMemoryReadLongNocache(MSH2, MSH2->regs.R[15] + 4 * k)); fprintf(stderr, " r8-14=%08x,%08x,%08x,%08x,%08x,%08x,%08x\n", (unsigned)MSH2->regs.R[8],(unsigned)MSH2->regs.R[9],(unsigned)MSH2->regs.R[10],(unsigned)MSH2->regs.R[11],(unsigned)MSH2->regs.R[12],(unsigned)MSH2->regs.R[13],(unsigned)MSH2->regs.R[14]); } }
+#endif
          break;
       case 8:
          ScuRegs->D0C = val;

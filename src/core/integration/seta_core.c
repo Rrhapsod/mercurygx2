@@ -11,12 +11,21 @@
 #include "memory.h"
 #undef MAX_INTERRUPTS
 #include "core/seta/runtime.h"
+#include "core/seta/arena_size.h"
 #ifdef MERCURYGX2_SETA_FASTPATH
 #include "core/seta/fastpath.h"
 #endif
 #include <string.h>
 SH2Interface_struct MercurySH2Seta;
 static SH2 native_cpu[2];
+#ifdef MERCURYGX2_RESET_TRACE
+#define RESET_RING 64
+#define RESET_ROM_RING 16
+static struct {u32 start,pr,r15,end;} reset_ring[RESET_RING],reset_rom[RESET_ROM_RING];
+static unsigned reset_pos,reset_rom_pos;
+static u32 reset_game_slices;
+static MgxResetTrace reset_trace;
+#endif
 #ifdef MERCURYGX2_SLAVE_CORE
 static int xcore_checked,xcore_ok;
 int mgx_seta_xcore(int *checked) {if(checked)*checked=xcore_checked;return xcore_ok;}
@@ -342,6 +351,39 @@ typedef struct {u32 r[16],pr;int t;
  unsigned touched,instrs,extra,counter;u32 step; /* registers read, instructions and branch cycles of a pass; delay-slot add #imm,Rn */
 #endif
 } PollState;
+#ifdef MERCURYGX2_POLL_MEMO
+/* Round 112: a slave that waits in a poll loop folds it slice after slice
+ * (Burning Rangers: ~1500 slices per frame), each time interpreting two
+ * passes. A pass is a function of the CPU state (R0-R15, PR, T, GBR), the
+ * code it fetches and the values it reads. After a plain fold the CPU is left
+ * in the state both passes produced; the second pass (from that very state)
+ * is recorded: its fetches and its reads. At the next slice start, the same
+ * state, the same code and the same values read again (in the same order, so
+ * at the same addresses) make the passes give the same result: the slice is
+ * consumed as poll_fold would, without interpreting. Any difference falls
+ * back to poll_fold. Loops reading VDP1 EDSR (B-bus: the read can finish a
+ * running SCU DMA) are not recorded; work RAM and own FRT reads have no
+ * effect that a repeated read changes. */
+#define POLL_MEMO_FETCHES 20
+#define POLL_MEMO_READS 12
+typedef struct {int valid,bad;u32 head,r[16],pr,gbr;int t;
+ unsigned counter;u32 step,cost; /* POLL_COUNT loops: counter register (16: none), its step and the cycles of a turn */
+ unsigned nf,nr;u32 fa[POLL_MEMO_FETCHES];u16 fop[POLL_MEMO_FETCHES];
+ u32 ra[POLL_MEMO_READS],rv[POLL_MEMO_READS];u8 rs[POLL_MEMO_READS];} PollMemo;
+static PollMemo poll_memo[2],poll_memo_rec;
+static PollMemo *poll_rec; /* recording pass, or NULL */
+static uint64_t poll_memo_hits[2];
+static inline int poll_fetch(SH2_struct *c,u32 a,u16 *op) {
+ (void)c;
+ if(!FOLD_FETCH(c,a,op))return 0;
+ if(poll_rec) {if(poll_rec->nf<POLL_MEMO_FETCHES) {poll_rec->fa[poll_rec->nf]=a;poll_rec->fop[poll_rec->nf++]=*op;} else poll_rec->bad=1;}
+ return 1;
+}
+#undef POLL_FETCH
+#define POLL_FETCH(c,a,op) poll_fetch((c),(a),(op))
+#else
+#define POLL_FETCH(c,a,op) FOLD_FETCH(c,a,op)
+#endif
 static int poll_read(SH2_struct *c,u32 a,unsigned size,u32 *v) {
  if(a&(size-1))return 0;
  if(a>=0xFFFFFE10 && a<0xFFFFFE20) {}                  /* own FRT registers */
@@ -352,6 +394,13 @@ static int poll_read(SH2_struct *c,u32 a,unsigned size,u32 *v) {
        (size==2 && (p&0x0FFFFFFF)==0x05D00010)))return 0; /* WRAM, VDP1 EDSR */
  }
  *v=size==1?(u32)(s32)(s8)c->MappedMemoryReadByte(c,a):size==2?(u32)(s32)(s16)c->MappedMemoryReadWord(c,a):c->MappedMemoryReadLong(c,a);
+#ifdef MERCURYGX2_POLL_MEMO
+ if(poll_rec) {
+  if(poll_rec->nr<POLL_MEMO_READS && !(a>=0x05D00000 && a<0x05E00000) && !(a>=0x25D00000 && a<0x25E00000)) {
+   poll_rec->ra[poll_rec->nr]=a;poll_rec->rv[poll_rec->nr]=*v;poll_rec->rs[poll_rec->nr++]=(u8)size;}
+  else poll_rec->bad=1;
+ }
+#endif
  return 1;
 }
 static int poll_test(u16 op,const u32 *r,int *t) {
@@ -377,13 +426,13 @@ static int poll_pass(SH2_struct *c,u32 head,PollState *st) {
  st->touched=0;st->instrs=0;st->extra=0;st->counter=16;st->step=0;
 #endif
  for(unsigned k=0;k<12;++k,pc+=2) {
-  u16 op;if(!FOLD_FETCH(c,pc,&op))return 0;
+  u16 op;if(!POLL_FETCH(c,pc,&op))return 0;
   const unsigned n=(op>>8)&15,m=(op>>4)&15,d=op&0xFF;u32 *r=st->r,v;
 #ifdef MERCURYGX2_POLL_COUNT
   st->touched|=1u<<n|1u<<m|1u;++st->instrs; /* conservative: every register field (and R0) counts as read */
   if((op>>8)==0x8D || (op>>8)==0x8F) { /* 80: bt/s, bf/s back to the head with "add #imm,Rn" in the delay slot */
    u16 ds;int t;
-   if(pc+4+(u32)((s32)(s8)d*2)!=head || !FOLD_FETCH(c,pc+2,&ds) || (ds&0xF000)!=0x7000)return 0;
+   if(pc+4+(u32)((s32)(s8)d*2)!=head || !POLL_FETCH(c,pc+2,&ds) || (ds&0xF000)!=0x7000)return 0;
    t=((op>>8)==0x8D)==(st->t!=0);
    if(!t)return 0;
    st->counter=(ds>>8)&15;st->step=(u32)(s32)(s8)(ds&0xFF);r[st->counter]+=st->step;
@@ -401,8 +450,8 @@ static int poll_pass(SH2_struct *c,u32 head,PollState *st) {
    r[0]=v;
    if(size==4) { /* jsr @R0; nop into rts; nop: only PR changes */
     u16 j1,j2,f1,f2;
-    if(FOLD_FETCH(c,pc+2,&j1) && j1==0x400B && FOLD_FETCH(c,pc+4,&j2) && j2==0x0009 &&
-       FOLD_FETCH(c,v,&f1) && f1==0x000B && FOLD_FETCH(c,v+2,&f2) && f2==0x0009) {st->pr=pc+6;pc+=4;k+=2;}
+    if(POLL_FETCH(c,pc+2,&j1) && j1==0x400B && POLL_FETCH(c,pc+4,&j2) && j2==0x0009 &&
+       POLL_FETCH(c,v,&f1) && f1==0x000B && POLL_FETCH(c,v+2,&f2) && f2==0x0009) {st->pr=pc+6;pc+=4;k+=2;}
    }
    continue;
   }
@@ -455,15 +504,61 @@ static int poll_count_fold(SH2_struct *c,u32 budget,unsigned i,const PollState *
  return 1;
 }
 #endif
+#ifdef MERCURYGX2_POLL_MEMO
+/* A counting loop (POLL_COUNT) is remembered the same way: no instruction of
+ * it reads the counter, so the passes take the same path and read the same
+ * cells whatever the counter holds; the registers are compared without it and
+ * the fold is poll_count_fold's (turns that fit, counter and cycles). */
+static int poll_memo_hit(SH2_struct *c,u32 budget,unsigned i) {
+ const PollMemo *m=&poll_memo[i];
+ if(!m->valid || c->regs.PC!=m->head || c->regs.PR!=m->pr || (int)c->regs.SR.part.T!=m->t || c->regs.GBR!=m->gbr)return 0;
+ if(m->counter<16) {
+  for(unsigned r=0;r<16;++r)if(r!=m->counter && c->regs.R[r]!=m->r[r])return 0;
+  if(c->cycles>=budget)return 0;
+ } else if(!mgx_regs16_equal(c->regs.R,m->r))return 0;
+ for(unsigned k=0;k<m->nf;++k) {u16 op;if(!FOLD_FETCH(c,m->fa[k],&op) || op!=m->fop[k])return 0;}
+ for(unsigned k=0;k<m->nr;++k) {u32 v;if(!poll_read(c,m->ra[k],m->rs[k],&v) || v!=m->rv[k])return 0;}
+#ifdef MERCURYGX2_POLL_COUNT
+ if(m->counter<16) {
+  const u32 turns=(budget-c->cycles+m->cost-1)/m->cost;
+  c->regs.R[m->counter]+=turns*m->step;c->cycles+=turns*m->cost;
+  ++mgx_poll_count_folds[i];++poll_folds[i];++poll_memo_hits[i];
+  return 1;
+ }
+#endif
+ c->cycles=budget;++poll_folds[i];++poll_memo_hits[i];
+ return 1;
+}
+#endif
 static int poll_fold(SH2_struct *c,u32 budget,unsigned i) {
  PollState a,b;
+#ifdef MERCURYGX2_POLL_MEMO
+ if(poll_memo_hit(c,budget,i))return 1;
+ poll_memo[i].valid=0;
+#endif
  mgx_regs16_copy(a.r,c->regs.R);a.pr=c->regs.PR;a.t=c->regs.SR.part.T;
  if(!poll_pass(c,c->regs.PC,&a))return 0;
+#ifdef MERCURYGX2_POLL_MEMO
+ poll_memo_rec.nf=poll_memo_rec.nr=0;poll_memo_rec.bad=0;poll_rec=&poll_memo_rec;
+ b=a;{const int ok=poll_pass(c,c->regs.PC,&b);poll_rec=NULL;if(!ok)return 0;}
+#else
  b=a;if(!poll_pass(c,c->regs.PC,&b))return 0;
+#endif
 #ifdef MERCURYGX2_POLL_COUNT
  if(a.counter<16) { /* the state before pass 1: the passes do not change c */
   PollState start;mgx_regs16_copy(start.r,c->regs.R);start.pr=c->regs.PR;start.t=c->regs.SR.part.T;
+#ifdef MERCURYGX2_POLL_MEMO
+  if(!poll_count_fold(c,budget,i,&start,&a,&b))return 0;
+  /* pass 2 took pass 1's path (same registers but the counter) */
+  if(!poll_memo_rec.bad && b.counter==a.counter) {
+   PollMemo *m=&poll_memo[i];*m=poll_memo_rec;
+   m->head=c->regs.PC;mgx_regs16_copy(m->r,c->regs.R);m->pr=c->regs.PR;m->t=a.t;m->gbr=c->regs.GBR;
+   m->counter=a.counter;m->step=a.step;m->cost=a.instrs+a.extra;m->valid=1;
+  }
+  return 1;
+#else
   return poll_count_fold(c,budget,i,&start,&a,&b);
+#endif
  }
  if(!mgx_regs16_equal(a.r,b.r) || a.pr!=b.pr || a.t!=b.t)return 0;
 #else
@@ -471,6 +566,17 @@ static int poll_fold(SH2_struct *c,u32 budget,unsigned i) {
 #endif
  mgx_regs16_copy(c->regs.R,a.r);c->regs.PR=a.pr;c->regs.SR.part.T=(unsigned)a.t;
  c->cycles=budget;++poll_folds[i];
+#ifdef MERCURYGX2_POLL_MEMO
+ /* pass 2 ran from the state just stored: it describes the next slice */
+ if(!poll_memo_rec.bad
+#ifdef MERCURYGX2_POLL_COUNT
+    && b.counter>=16 /* pass 2 was not a counting turn (the next pass 1 takes its path) */
+#endif
+   ) {
+  PollMemo *m=&poll_memo[i];*m=poll_memo_rec;
+  m->head=c->regs.PC;mgx_regs16_copy(m->r,a.r);m->pr=a.pr;m->t=a.t;m->gbr=c->regs.GBR;m->counter=16;m->valid=1;
+ }
+#endif
  return 1;
 }
 #endif
@@ -571,7 +677,7 @@ static int init(enum SHMODELTYPE model,SH2_struct *m,SH2_struct *s) {
  memset(delay_folds,0,sizeof(delay_folds));memset(delay_iterations,0,sizeof(delay_iterations));
 #endif
  if(model!=SHMT_SH2 || SH2InterpreterInit(model,m,s)) {stats.error=1;return -1;}
- void *rx=mgx_jit_arena_open(4*1024*1024,&stats.core);
+ void *rx=mgx_jit_arena_open(SETA_ARENA_WORDS*4u,&stats.core);
  if(!rx) {stats.error=2;return -1;}
  SetaBus bus={0,read_bus,write_bus,fetch_bus};
  if(!mgx_jit_arena_publish()) {mgx_jit_arena_close();stats.error=3;return -1;}
@@ -581,6 +687,9 @@ static int init(enum SHMODELTYPE model,SH2_struct *m,SH2_struct *s) {
  if(!xcore_checked) {xcore_ok=mgx_jit_arena_xcore_probe(stats.core==0?2:(stats.core+1)%3);xcore_checked=1;}
 #endif
  if(!seta_open(rx,publish,bus)) {mgx_jit_arena_close();stats.error=3;return -1;}
+#ifdef MERCURYGX2_RESET_TRACE
+ memset(&reset_trace,0,sizeof(reset_trace));reset_pos=reset_rom_pos=0;reset_game_slices=0;
+#endif
  opened=1;stats.ready=1;
 #ifdef MERCURYGX2_SLAVE_CORE
  spec_open(stats.core==0?2:(stats.core+1)%3);
@@ -873,10 +982,118 @@ void mgx_seta_lockstep_report(void) {
  }
 }
 #endif
+#ifdef MERCURYGX2_SCU_CBUS_HALT
+/* round 99: an SCU DMA on the CPU bus halts both SH-2s while it runs
+ * (scu.c ScuCBusHalt, Mednafen's RecalcDMAHalt): a slice that starts while
+ * one is active is skipped, the DMA advancing by time in ScuExec meanwhile.
+ * The SH-2 whose write started it ends its slice at the end of the current
+ * generated block (or at once outside generated code). */
+extern int ScuCBusHalt(void);
+extern void (*mgx_scu_halt_hook)(void),(*mgx_scu_charge_hook)(u32);
+static int seta_in_run;
+static u32 run_budget;
+unsigned long long mgx_scu_halt_slices[2],mgx_scu_halt_ends[2];
+static void scu_halt_now(void) {
+ if(!owner)return;
+ const unsigned i=owner->isslave!=0;++mgx_scu_halt_ends[i];
+ /* inside seta_run the count is relative (cycles - budget, the block exits
+    when it reaches 0; c->cycles = budget + s->cycles afterwards) */
+ if(seta_in_run) {if((s32)native_cpu[i].cycles<0)native_cpu[i].cycles=0;}
+ else if(owner->cycles<run_budget)owner->cycles=run_budget;
+}
+/* a DMA that only read the CPU bus ran to its end inside the SH-2 write that
+   started it: both SH-2s were halted for its time, which goes to the CPU that
+   started it (relative count inside seta_run) and to the other one (its next
+   or current slice is that much shorter; the excess carries over as usual) */
+static void scu_charge_now(u32 n) {
+ if(!owner)return;
+ const unsigned i=owner->isslave!=0;
+ if(seta_in_run)native_cpu[i].cycles+=n;else owner->cycles+=n;
+ SH2_struct *const other=i?MSH2:SSH2;
+ if(other)other->cycles+=n;
+}
+#endif
+#ifdef MERCURYGX2_SCU_DSP_SYNC
+/* scu.c ScuDspSync: the running SH-2's cycles in its slice (0 outside one) */
+extern u32 (*mgx_sh2_pos_hook)(void);
+static int dsp_in_run;
+static u32 dsp_budget;
+static u32 sh2_pos_now(void) {
+ if(!owner)return 0;
+ const unsigned i=owner->isslave!=0;
+ const s32 p=dsp_in_run?(s32)dsp_budget+(s32)native_cpu[i].cycles:(s32)owner->cycles;
+ return p<0?0:(u32)p>dsp_budget?dsp_budget:(u32)p;
+}
+#endif
+#ifdef MERCURYGX2_SH2_DMA_AHEAD
+/* sh2core.c MgxSh2DmaAhead: the requested cycles of sh's running slice
+   (0 outside one), for an on-chip DMA started inside it */
+extern u32 (*mgx_sh2_budget_hook)(SH2_struct *sh);
+static u32 dma_budget;
+static u32 sh2_budget_now(SH2_struct *sh) {return owner && owner==sh?dma_budget:0;}
+#endif
+#ifdef MERCURYGX2_RESET_TRACE
+/* 109 (diagnostic): Deep Fear (physical 102) went back to the BIOS CD menu
+ * during a room change, with no reset buttons held, and the replay of the
+ * session did not reach it. The master's last slices (start PC, PR, R15,
+ * end PC) are kept in a ring (slices starting in the BIOS ROM in a second
+ * one); the first time the master reaches the BIOS
+ * reset code (0x200-0x29F, or a fill routine it called) after running the
+ * game, the ring, the registers
+ * and the stack words are frozen for the log (with the CD commands, cs2.c).
+ * Read only: no emulated state changes. */
+extern unsigned long long mercury_saturn_frames(void) __attribute__((weak));
+extern unsigned mgx_cs2_trace(u16 out[32][9]); /* cs2.c */
+static int reset_in_rom(u32 a) {return (a>>29)<=1 && (a&0x07FFFFFF)<0x80000;}
+static void reset_trace_slice(SH2_struct *c,u32 start,u32 pr,u32 r15) {
+ const u32 end=c->regs.PC,phys=end&0x07FFFFFF;
+ /* slices starting in the BIOS ROM go to their own small ring, so a long
+    BIOS start-up cannot push the game's last slices out */
+ if(reset_in_rom(start)) {const unsigned j=reset_rom_pos++%RESET_ROM_RING;
+  reset_rom[j].start=start;reset_rom[j].pr=pr;reset_rom[j].r15=r15;reset_rom[j].end=end;}
+ else {const unsigned j=reset_pos++%RESET_RING;
+  reset_ring[j].start=start;reset_ring[j].pr=pr;reset_ring[j].r15=r15;reset_ring[j].end=end;}
+ if((start&0x0FF00000)==0x06000000) {if(reset_game_slices<0xFFFFFFFFu)++reset_game_slices;}
+ if(phys<0x200 || phys>=0x300 || (end>>29)>1 || reset_game_slices<100000 || reset_trace.ready)return;
+ /* 0x2A0-0x2FF are also fill routines that games call (Burning Rangers at
+    boot): only the reset code itself, or a fill it called (PR in it) */
+ if(phys>=0x2A0 && ((c->regs.PR&0x07FFFFFF)<0x200 || (c->regs.PR&0x07FFFFFF)>=0x2A0 || (c->regs.PR>>29)>1))return;
+ /* the BIOS reset code after the game ran: freeze once per boot */
+ reset_trace.frame=mercury_saturn_frames?mercury_saturn_frames():0;
+ for(unsigned k=0;k<RESET_RING;++k) {const unsigned j=(reset_pos-RESET_RING+k)%RESET_RING;
+  reset_trace.start[k]=reset_ring[j].start;reset_trace.pr[k]=reset_ring[j].pr;reset_trace.r15[k]=reset_ring[j].r15;reset_trace.end[k]=reset_ring[j].end;}
+ for(unsigned k=0;k<RESET_ROM_RING;++k) {const unsigned j=(reset_rom_pos-RESET_ROM_RING+k)%RESET_ROM_RING;
+  reset_trace.rom_start[k]=reset_rom[j].start;reset_trace.rom_pr[k]=reset_rom[j].pr;reset_trace.rom_end[k]=reset_rom[j].end;}
+ for(unsigned k=0;k<16;++k)reset_trace.r[k]=c->regs.R[k];
+ reset_trace.sr=c->regs.SR.all;reset_trace.pr_now=c->regs.PR;reset_trace.vbr=c->regs.VBR;reset_trace.gbr=c->regs.GBR;
+ {const u32 sp=reset_ring[(reset_pos-1)%RESET_RING].r15; /* at the start of the game's last slice */
+  reset_trace.sp=sp;
+  for(unsigned k=0;k<16;++k)reset_trace.stack[k]=((sp&0x0FF00000)==0x06000000)?MappedMemoryReadLongNocache(c,sp+4*k):0;}
+ reset_trace.cd_count=mgx_cs2_trace(reset_trace.cd);
+ reset_trace.game_slices=reset_game_slices;reset_game_slices=0;
+ reset_trace.ready=1;
+}
+int mgx_reset_trace_take(MgxResetTrace *out) {
+ if(!reset_trace.ready || reset_trace.taken)return 0;
+ if(out)*out=reset_trace;
+ reset_trace.taken=1;
+ return 1;
+}
+#endif
 static void exec(SH2_struct *c,u32 budget) {
  unsigned i=c->isslave!=0;SH2 *s=&native_cpu[i];
  if(!opened || stats.error) {c->cycles=budget;return;}
+#ifdef MERCURYGX2_SCU_CBUS_HALT
+ mgx_scu_halt_hook=scu_halt_now;mgx_scu_charge_hook=scu_charge_now;run_budget=budget;
+ if(ScuCBusHalt()) {if(c->cycles<budget)c->cycles=budget;++mgx_scu_halt_slices[i];return;}
+#endif
+#ifdef MERCURYGX2_SCU_DSP_SYNC
+ mgx_sh2_pos_hook=sh2_pos_now;dsp_budget=budget;
+#endif
  owner=c;
+#ifdef MERCURYGX2_SH2_DMA_AHEAD
+ mgx_sh2_budget_hook=sh2_budget_now;dma_budget=budget;
+#endif
  /* Consume the actual core queue here. Device callbacks may enqueue new IRQs
   * during execution; never copy an old native queue back over those IRQs. */
  if(c->NumberOfInterrupts && c->interrupts[c->NumberOfInterrupts-1].level>c->regs.SR.part.I) {
@@ -895,7 +1112,7 @@ static void exec(SH2_struct *c,u32 budget) {
 #ifdef MGX_SETA_DEBUG_WATCH
  { /* Diagnosis only: MGX_SETA_INTERP=lo-hi[,cpu] runs slices starting in that PC range on the interpreter. */
   static u32 lo=1,hi;static int cpu;
-  if(lo==1) {const char *r=getenv("MGX_SETA_INTERP");lo=hi=0;cpu=0;if(r) {char *e;lo=(u32)strtoul(r,&e,16);if(*e=='-')hi=(u32)strtoul(e+1,&e,16);if(*e==',')cpu=atoi(e+1);}}
+  if(lo==1) {const char *r=getenv("MGX_SETA_INTERP");lo=hi=0;cpu=0;if(r) {char *e;lo=(u32)strtoul(r,&e,16);if(*e=='-')hi=(u32)strtoul(e+1,&e,16);if(*e==',' || *e==':')cpu=atoi(e+1); /* round 105: ':' too (the runner splits cases at commas) */}}
   if(hi && (int)i==cpu && c->regs.PC>=lo && c->regs.PC<hi) {SH2InterpreterExec(c,budget);owner=0;return;}
  }
 #endif
@@ -944,6 +1161,9 @@ static void exec(SH2_struct *c,u32 budget) {
  s->pr=c->regs.PR;s->gbr=c->regs.GBR;s->vbr=c->regs.VBR;s->mach=c->regs.MACH;s->macl=c->regs.MACL;
  s->cycles=c->cycles;s->iqr_count=0;s->flags=i?SH2_FLAG_SLAVE:0;
  u32 before=c->cycles;
+#ifdef MERCURYGX2_RESET_TRACE
+ const u32 before_pc=c->regs.PC,before_pr=c->regs.PR,before_r15=c->regs.R[15];
+#endif
 #ifdef MGX_SETA_DEBUG_WATCH
  /* Diagnosis only (never in a candidate): MGX_SETA_WATCH=hexaddr reports the
   * slice in which that long changed, with the slice start/end PCs. */
@@ -957,7 +1177,19 @@ static void exec(SH2_struct *c,u32 budget) {
  #ifdef MERCURYGX2_SETA_LINKS
  route(c);
  #endif
+#ifdef MERCURYGX2_SCU_CBUS_HALT
+ seta_in_run=1;
+#endif
+#ifdef MERCURYGX2_SCU_DSP_SYNC
+ dsp_in_run=1;
+#endif
  if(!seta_run(s,budget))stats.error=5;
+#ifdef MERCURYGX2_SCU_CBUS_HALT
+ seta_in_run=0;
+#endif
+#ifdef MERCURYGX2_SCU_DSP_SYNC
+ dsp_in_run=0;
+#endif
  #ifdef MERCURYGX2_SLAVE_CORE
  if(i)slave_ran_code=1;else master_ran_code=1;
  #endif
@@ -993,6 +1225,9 @@ static void exec(SH2_struct *c,u32 budget) {
   seta_foreign=0;++mgx_seta_foreign_slices[i];
   if(!c->isSleeping && c->cycles<budget)SH2InterpreterExec(c,budget);
  }
+#ifdef MERCURYGX2_RESET_TRACE
+ if(!i)reset_trace_slice(c,before_pc,before_pr,before_r15);
+#endif
  ++stats.slices[i];stats.cycles[i]+=c->cycles-before;owner=0;
 #ifdef MGX_IDLE_VERIFY
  idle_verify_end(c,i);
@@ -1050,6 +1285,9 @@ void mgx_seta_delay_stats(uint64_t folds[2],uint64_t iterations[2]) {
 int mgx_seta_poll_loops(int enabled) {if(opened)return 0;poll_loops=!!enabled;return 1;}
 int mgx_seta_poll_loops_enabled(void) {return poll_loops;}
 void mgx_seta_poll_stats(uint64_t folds[2]) {folds[0]=poll_folds[0];folds[1]=poll_folds[1];}
+#ifdef MERCURYGX2_POLL_MEMO
+void mgx_seta_poll_memo_stats(uint64_t hits[2]) {hits[0]=poll_memo_hits[0];hits[1]=poll_memo_hits[1];}
+#endif
 #endif
 #ifdef MERCURYGX2_IDLE_LOOPS
 int mgx_seta_idle_loops(int enabled) {if(opened)return 0;idle_loops=!!enabled;return 1;}

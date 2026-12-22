@@ -70,8 +70,129 @@ VDP1_BUDGET ?= 0
 VDP1_LATE_READ ?= 0
 # 98: registers written during VBLANK reach the per-line copies of the image drawn at VBLANK-OUT (vdp2.c)
 VDP2_VBLANK_LINES ?= 0
+SCU_DSTA_LEVELS ?= 0
+SCU_BUS_WAIT ?= 0
+SCU_CBUS_HALT ?= 0
+# 99: an SH-2 access to the SCU DSP ports first runs the DSP up to that SH-2 cycle (scu.c ScuDspSync)
+SCU_DSP_SYNC ?= 0
+# 102: SCU DSP LPS/BTM loops one cycle per pass with LOP modulo 0x1000, as Mednafen (scu.c)
+SCU_DSP_LOOP_EXACT ?= 0
+# 101: SCSP sample playback interpolated (Mednafen), exact loop wrap, 27/32 output level (scsp.c)
+SCSP_LERP ?= 0
+SCSP_LOOP_EXACT ?= 0
+SCSP_OUT_LEVEL ?= 0
+# 102: SCSP OCT/FNS register bit 10 XORed with the implied 1 of 1.FNS (Mednafen; MK Trilogy announcer)
+SCSP_FNS_BIT10 ?= 0
+# 105: CD "Initialize CD System" soft reset bit (filters, partitions, transfers; Mednafen SWReset; cs2.c)
+CS2_SOFT_RESET ?= 0
+# 105: SH-2 instruction fetch from sound RAM (X-Men COTA calls code there; sh2int.c fetch list)
+FETCH_SOUND_RAM ?= 0
+# 105: the 68000 runs the elapsed slices before each SH-2 access to the sound side (Vampire Savior; scsp.c)
+SOUND_CATCHUP ?= 0
+# 107: VDP1 erase window bounds as Mednafen (X3*8 exclusive; Sexy Parodius data at x 320+; vidsoft.c)
+VDP1_ERASE_EXACT ?= 0
+# 107: Seta code arena 16 MiB instead of 4 MiB (Burning Rangers refilled 4 MiB every ~30 frames; arena_size.h)
+SETA_ARENA16 ?= 0
+# 107: a block index invalidated before gets a worst-case arena region that its
+# later recompiles reuse (Burning Rangers self-modifying code; compiler.c)
+SETA_REUSE ?= 0
+# 108: a rewritten block keeps up to four compiled versions with their SH-2
+# words; a lookup whose words match one installs it without compiling
+# (Burning Rangers patches six blocks ~130 times a frame; compiler.c)
+SETA_VERSIONS ?= 0
+# 108: a SINIT written while the slave's capture flag is still set by a SINIT
+# of the same master slice is captured when the slave clears the flag
+# (Mr. Bones: two SINITs in one slice were seen as one; sh2core.c)
+SINIT_PENDING ?= 0
+# 108: the interpreter fetches code in the cache data array (0xC0000000,
+# cache used as RAM) from DataArray with the cache model off, as data accesses
+# do (Mr. Bones' slave decoder; sh2int.c, sh2idle.c)
+CACHE_RAM_FETCH ?= 0
+# 108: an SCU DMA whose source or destination has no SCU bus (BIOS, low work
+# RAM...) or whose ends share a bus transfers nothing and raises the illegal
+# DMA interrupt (Deep Fear movies: a DMA from address 0 overwrote the first
+# VDP1 command; scu.c, Mednafen)
+SCU_DMA_BUS_CHECK ?= 0
+# 108: a VDP1 lane on the sound worker's core yields between commands while a
+# sound job waits (Burning Rangers: the lane kept core 0 for whole draws and the
+# emulation core ran the sound jobs; vdp1.c, sound_worker.c; timing only)
+SOUND_YIELD ?= 0
+# 108: the VDP1 lane split balances the lanes' end times from the owner's
+# submission, not their working time (lane 1 starts late on a busy core 0;
+# vidsoft.c, video_workers.cpp; rows only)
+VDP1_LANE_SPAN ?= 0
+# 109: a second sound worker on core 2 takes the posted jobs while the one on
+# core 0 is preempted (Burning Rangers: the owner ran ~1/3 of the jobs itself;
+# sound_worker.c; which thread runs a job only)
+SOUND_HELPER ?= 0
+# 109: the owner finishes the posted sound job before submitting the VDP2
+# describe parts, which would freeze it on the workers' cores (scsp.c, vidsoft.c)
+VG_SOUND_DRAIN ?= 0
+# 109 (diagnostic): the master's last slices, registers, stack and CD commands
+# logged when it enters the BIOS reset code after the game ran (Deep Fear went
+# back to the BIOS CD menu; seta_core.c, cs2.c; read only)
+RESET_TRACE ?= 0
+# 110: an SH-2 on-chip DMA started inside a slice gets that slice's DMA ticks
+# at once instead of after the slice, so the code after the start reads what
+# the DMA wrote (Deep Fear went to the BIOS CD menu: a 2-byte DMA copy read 20
+# instructions later; sh2core.c, seta_core.c)
+SH2_DMA_AHEAD ?= 0
+# 111: in double-density interlace the field with TVSTAT ODD = 1 shows the
+# even lines, as Mednafen; Yabause showed the odd ones, so the VDP1 field a
+# game picks from ODD (FBCR DIL) sat one line off the VDP2 layers (Cotton
+# Boomerang's title and portraits blurred; vidsoft.c)
+INTERLACE_FIELD ?= 0
+# 111: the sound 68000 (Musashi) reads and writes sound RAM directly instead
+# of through two function pointers per access (exact; musashi/m68kcpu.h)
+M68K_FAST_MEM ?= 0
+# 111: 68000 scan loops (move.b (An),Dx / beq / lea d(An),An / dbf) over zero
+# bytes of sound RAM applied at once, with the same registers, flags and
+# cycles (the SEGA sound driver's command-slot scan: half of Burning Rangers'
+# 68000 time; musashi/m68kcpu.c)
+M68K_SCAN_FOLD ?= 0
+# 111: the SCSP DSP runs its live steps of a sample in one function with its
+# registers in locals (same operations; the per-step calls and state stores
+# were most of Burning Rangers' sound time; scspdsp.c). Needs SCSP_DSP=1
+SCSP_DSP_FAST ?= 0
+# 112: VDP1 sprite lines in 16-bit pixel mode plot through one function with
+# the per-command state (clip, mode, mesh, lanes) set once per line instead of
+# putpixel's per-pixel tests; same writes and same lane state as putpixel and
+# getpixel (vdp1_exact.inc). Burning Rangers' textured gouraud sprites.
+VDP1_MID ?= 0
+# 112: a poll loop folded at slice start is remembered (CPU state, code and
+# values read by the second pass); the next slice with the same state, code
+# and values is consumed without interpreting the passes (seta_core.c)
+POLL_MEMO ?= 0
+# 112: bus-wait wrappers test the SCU DMA slot before calling ScuBusWait, and
+# SCU DMA ticks call the page handler behind the wrapper while ScuBusWait
+# would return at once (scu.c, memory.c). Needs SCU_BUS_WAIT, SCU_CBUS_HALT
+# and SCU_DMA_FAST
+SCU_DMA_DIRECT ?= 0
+# 110: SH-2/SCU writes to sound RAM are posted to the next sound job (or the
+# owner's next sound access) with their 68000 catch-up cycles, in order,
+# instead of waiting for the job and running the 68000 on the owner
+# (Burning Rangers spun ~5 ms a frame on them; scsp.c, needs SOUND_CATCHUP)
+SOUND_POSTED_WRITES ?= 0
+# 110: up to 8 line jobs of sound queue up while MCIEB is 0 (no SCSP interrupt
+# to the SH-2s can be raised): the owner waits only for room, at synced
+# sound accesses and at frame end (Burning Rangers waited at half of all
+# lines; scsp.c, sound_worker.c; needs SOUND_POSTED_WRITES and SOUND_STEAL)
+SOUND_PIPELINE ?= 0
+# 113: sound queue of 64 line jobs instead of 8, and the owner's sound waits
+# logged by kind and by line (scsp.c; needs SOUND_PIPELINE)
+SOUND_DEPTH64 ?= 0
+# 101: VDP2 line scroll table read per interval group X/Y/zoom (vidsoft.c, Mednafen)
+VDP2_LINE_SCROLL ?= 0
+# 101: RBG coefficient table in the color RAM when RAMCTL CRKTE is set (vidshared, GPU shader)
+VDP2_COEF_CRAM ?= 0
 # 81: VDP2 packet and VDP1 state written to logs/pause-N-*.bin at each MENU pause (diagnosis)
 PAUSE_DUMP ?= 0
+# 102: game saves per game: saves/<game>.bkr (first copy from the shared backup.bin)
+SAVE_PER_GAME ?= 0
+# 102: 4 Mbit backup RAM cartridge saves/<game>.bcr for games without a RAM cartridge
+BACKUP_CART ?= 0
+# 102: .m3u multi-disc playlists in the game list, disc change from the pause screen
+DISC_M3U ?= 0
 # 0.3.1: CHD disc images (third_party/libretro-common rchd reader, MIT)
 DISC_CHD ?= 0
 # 0.3.1: FAT32 USB drive (games) through libfat + libmocha. Needs an SDK
@@ -84,6 +205,8 @@ PC_SAMPLE ?= 0
 # 0.3.1: IDLE_LOOPS also folds wait loops that store (same values every pass)
 IDLE_WRITES ?= 0
 SOUND_DIRECT ?= 0
+# 102: direct sound mode keeps 80 ms buffered instead of 50 ms (sound_ax.c)
+SOUND_DIRECT_DEEP ?= 0
 VDP1_ASYNC ?= 0
 VDP1_DIRTY ?= 0
 VDP2_ASYNC ?= 0
@@ -967,6 +1090,15 @@ endif
 ifeq ($(PAUSE_DUMP),1)
 CPPFLAGS += -DMERCURYGX2_PAUSE_DUMP=1
 endif
+ifeq ($(SAVE_PER_GAME),1)
+CPPFLAGS += -DMERCURYGX2_SAVE_PER_GAME=1
+endif
+ifeq ($(BACKUP_CART),1)
+CPPFLAGS += -DMERCURYGX2_BACKUP_CART=1
+endif
+ifeq ($(DISC_M3U),1)
+CPPFLAGS += -DMERCURYGX2_DISC_M3U=1
+endif
 ifeq ($(VDP1_SWAP_JOIN),1)
 CPPFLAGS += -DMERCURYGX2_VDP1_SWAP_JOIN=1
 CORE_PROFILE_OPTION += --feature VDP1_SWAP_JOIN
@@ -983,6 +1115,186 @@ endif
 ifeq ($(VDP2_VBLANK_LINES),1)
 CPPFLAGS += -DMERCURYGX2_VDP2_VBLANK_LINES=1
 CORE_PROFILE_OPTION += --feature VDP2_VBLANK_LINES
+endif
+ifeq ($(SCU_DSTA_LEVELS),1)
+CPPFLAGS += -DMERCURYGX2_SCU_DSTA_LEVELS=1
+CORE_PROFILE_OPTION += --feature SCU_DSTA_LEVELS
+endif
+ifeq ($(SCU_BUS_WAIT),1)
+CPPFLAGS += -DMERCURYGX2_SCU_BUS_WAIT=1
+CORE_PROFILE_OPTION += --feature SCU_BUS_WAIT
+endif
+ifeq ($(SCU_CBUS_HALT),1)
+CPPFLAGS += -DMERCURYGX2_SCU_CBUS_HALT=1
+CORE_PROFILE_OPTION += --feature SCU_CBUS_HALT
+endif
+ifeq ($(SCU_DSP_SYNC),1)
+CPPFLAGS += -DMERCURYGX2_SCU_DSP_SYNC=1
+CORE_PROFILE_OPTION += --feature SCU_DSP_SYNC
+endif
+ifeq ($(SCU_DSP_LOOP_EXACT),1)
+CPPFLAGS += -DMERCURYGX2_SCU_DSP_LOOP_EXACT=1
+CORE_PROFILE_OPTION += --feature SCU_DSP_LOOP_EXACT
+endif
+ifeq ($(SCSP_LERP),1)
+CPPFLAGS += -DMERCURYGX2_SCSP_LERP=1
+CORE_PROFILE_OPTION += --feature SCSP_LERP
+endif
+ifeq ($(SCSP_LOOP_EXACT),1)
+CPPFLAGS += -DMERCURYGX2_SCSP_LOOP_EXACT=1
+CORE_PROFILE_OPTION += --feature SCSP_LOOP_EXACT
+endif
+ifeq ($(SCSP_OUT_LEVEL),1)
+CPPFLAGS += -DMERCURYGX2_SCSP_OUT_LEVEL=1
+CORE_PROFILE_OPTION += --feature SCSP_OUT_LEVEL
+endif
+ifeq ($(SCSP_FNS_BIT10),1)
+CPPFLAGS += -DMERCURYGX2_SCSP_FNS_BIT10=1
+CORE_PROFILE_OPTION += --feature SCSP_FNS_BIT10
+endif
+ifeq ($(CS2_SOFT_RESET),1)
+CPPFLAGS += -DMERCURYGX2_CS2_SOFT_RESET=1
+CORE_PROFILE_OPTION += --feature CS2_SOFT_RESET
+endif
+ifeq ($(FETCH_SOUND_RAM),1)
+CPPFLAGS += -DMERCURYGX2_FETCH_SOUND_RAM=1
+CORE_PROFILE_OPTION += --feature FETCH_SOUND_RAM
+endif
+ifeq ($(SOUND_CATCHUP),1)
+CPPFLAGS += -DMERCURYGX2_SOUND_CATCHUP=1
+CORE_PROFILE_OPTION += --feature SOUND_CATCHUP
+endif
+ifeq ($(VDP1_ERASE_EXACT),1)
+CPPFLAGS += -DMERCURYGX2_VDP1_ERASE_EXACT=1
+CORE_PROFILE_OPTION += --feature VDP1_ERASE_EXACT
+endif
+ifeq ($(SETA_ARENA16),1)
+CPPFLAGS += -DMERCURYGX2_SETA_ARENA16=1
+endif
+ifeq ($(SETA_REUSE),1)
+CPPFLAGS += -DMERCURYGX2_SETA_REUSE=1
+endif
+ifeq ($(SETA_VERSIONS),1)
+ifneq ($(SETA_REUSE),1)
+$(error SETA_VERSIONS needs SETA_REUSE)
+endif
+CPPFLAGS += -DMERCURYGX2_SETA_VERSIONS=1
+endif
+ifeq ($(SINIT_PENDING),1)
+CPPFLAGS += -DMERCURYGX2_SINIT_PENDING=1
+CORE_PROFILE_OPTION += --feature SINIT_PENDING
+endif
+ifeq ($(CACHE_RAM_FETCH),1)
+CPPFLAGS += -DMERCURYGX2_CACHE_RAM_FETCH=1
+CORE_PROFILE_OPTION += --feature CACHE_RAM_FETCH
+endif
+ifeq ($(VDP1_LANE_SPAN),1)
+ifneq ($(VDP1_LANES),1)
+$(error VDP1_LANE_SPAN needs VDP1_LANES)
+endif
+CPPFLAGS += -DMERCURYGX2_VDP1_LANE_SPAN=1
+CORE_PROFILE_OPTION += --feature VDP1_LANE_SPAN
+endif
+ifeq ($(SOUND_HELPER),1)
+ifneq ($(SOUND_STEAL),1)
+$(error SOUND_HELPER needs SOUND_STEAL)
+endif
+CPPFLAGS += -DMERCURYGX2_SOUND_HELPER=1
+CORE_PROFILE_OPTION += --feature SOUND_HELPER
+endif
+ifeq ($(RESET_TRACE),1)
+CPPFLAGS += -DMERCURYGX2_RESET_TRACE=1
+CORE_PROFILE_OPTION += --feature RESET_TRACE
+endif
+ifeq ($(SH2_DMA_AHEAD),1)
+CPPFLAGS += -DMERCURYGX2_SH2_DMA_AHEAD=1
+CORE_PROFILE_OPTION += --feature SH2_DMA_AHEAD
+endif
+ifeq ($(INTERLACE_FIELD),1)
+CPPFLAGS += -DMERCURYGX2_INTERLACE_FIELD=1
+CORE_PROFILE_OPTION += --feature INTERLACE_FIELD
+endif
+ifeq ($(M68K_FAST_MEM),1)
+CPPFLAGS += -DMERCURYGX2_M68K_FAST_MEM=1
+CORE_PROFILE_OPTION += --feature M68K_FAST_MEM
+endif
+ifeq ($(M68K_SCAN_FOLD),1)
+CPPFLAGS += -DMERCURYGX2_M68K_SCAN_FOLD=1
+CORE_PROFILE_OPTION += --feature M68K_SCAN_FOLD
+endif
+ifeq ($(VDP1_MID),1)
+ifneq ($(VDP1_EXACT),1)
+$(error VDP1_MID=1 needs VDP1_EXACT=1)
+endif
+CPPFLAGS += -DMERCURYGX2_VDP1_MID=1
+CORE_PROFILE_OPTION += --feature VDP1_MID
+endif
+ifeq ($(SCU_DMA_DIRECT),1)
+ifneq ($(SCU_BUS_WAIT)$(SCU_CBUS_HALT)$(SCU_DMA_FAST),111)
+$(error SCU_DMA_DIRECT=1 needs SCU_BUS_WAIT=1 SCU_CBUS_HALT=1 SCU_DMA_FAST=1)
+endif
+CPPFLAGS += -DMERCURYGX2_SCU_DMA_DIRECT=1
+CORE_PROFILE_OPTION += --feature SCU_DMA_DIRECT
+endif
+ifeq ($(POLL_MEMO),1)
+ifneq ($(POLL_LOOPS),1)
+$(error POLL_MEMO=1 needs POLL_LOOPS=1)
+endif
+CPPFLAGS += -DMERCURYGX2_POLL_MEMO=1
+endif
+ifeq ($(SCSP_DSP_FAST),1)
+ifneq ($(SCSP_DSP),1)
+$(error SCSP_DSP_FAST=1 needs SCSP_DSP=1)
+endif
+CPPFLAGS += -DMERCURYGX2_SCSP_DSP_FAST=1
+CORE_PROFILE_OPTION += --feature SCSP_DSP_FAST
+endif
+ifeq ($(SOUND_POSTED_WRITES),1)
+ifneq ($(SOUND_CORE)$(SOUND_CATCHUP),11)
+$(error SOUND_POSTED_WRITES=1 requires SOUND_CORE=1 SOUND_CATCHUP=1)
+endif
+CPPFLAGS += -DMERCURYGX2_SOUND_POSTED_WRITES=1
+CORE_PROFILE_OPTION += --feature SOUND_POSTED_WRITES
+endif
+ifeq ($(SOUND_PIPELINE),1)
+ifneq ($(SOUND_POSTED_WRITES)$(SOUND_STEAL),11)
+$(error SOUND_PIPELINE=1 requires SOUND_POSTED_WRITES=1 SOUND_STEAL=1)
+endif
+CPPFLAGS += -DMERCURYGX2_SOUND_PIPELINE=1
+CORE_PROFILE_OPTION += --feature SOUND_PIPELINE
+endif
+ifeq ($(VG_SOUND_DRAIN),1)
+ifneq ($(SOUND_CORE)$(VG_SPLIT),11)
+$(error VG_SOUND_DRAIN needs SOUND_CORE and VG_SPLIT)
+endif
+CPPFLAGS += -DMERCURYGX2_VG_SOUND_DRAIN=1
+CORE_PROFILE_OPTION += --feature VG_SOUND_DRAIN
+endif
+ifeq ($(SOUND_YIELD),1)
+ifneq ($(SOUND_STEAL),1)
+$(error SOUND_YIELD needs SOUND_STEAL)
+endif
+CPPFLAGS += -DMERCURYGX2_SOUND_YIELD=1
+CORE_PROFILE_OPTION += --feature SOUND_YIELD
+endif
+ifeq ($(SOUND_DEPTH64),1)
+ifneq ($(SOUND_PIPELINE),1)
+$(error SOUND_DEPTH64 needs SOUND_PIPELINE)
+endif
+CPPFLAGS += -DMERCURYGX2_SOUND_DEPTH64=1
+CORE_PROFILE_OPTION += --feature SOUND_DEPTH64
+endif
+ifeq ($(SCU_DMA_BUS_CHECK),1)
+CPPFLAGS += -DMERCURYGX2_SCU_DMA_BUS_CHECK=1
+CORE_PROFILE_OPTION += --feature SCU_DMA_BUS_CHECK
+endif
+ifeq ($(VDP2_LINE_SCROLL),1)
+CPPFLAGS += -DMERCURYGX2_VDP2_LINE_SCROLL=1
+CORE_PROFILE_OPTION += --feature VDP2_LINE_SCROLL
+endif
+ifeq ($(VDP2_COEF_CRAM),1)
+CPPFLAGS += -DMERCURYGX2_VDP2_COEF_CRAM=1
+CORE_PROFILE_OPTION += --feature VDP2_COEF_CRAM
 endif
 ifeq ($(POLL_COUNT),1)
 CPPFLAGS += -DMERCURYGX2_POLL_COUNT=1
@@ -1025,6 +1337,12 @@ ifneq ($(SOUND),1)
 $(error SOUND_DIRECT needs SOUND)
 endif
 CPPFLAGS += -DMERCURYGX2_SOUND_DIRECT=1
+endif
+ifeq ($(SOUND_DIRECT_DEEP),1)
+ifneq ($(SOUND_DIRECT),1)
+$(error SOUND_DIRECT_DEEP needs SOUND_DIRECT)
+endif
+CPPFLAGS += -DSOUND_DIRECT_TARGET=3528 -DSOUND_DIRECT_MAX=5120
 endif
 ifeq ($(VDP1_FIELD_SKIP),1)
 ifneq ($(VDP1_EXACT),1)
@@ -1195,14 +1513,14 @@ CPPFLAGS += -DMERCURYGX2_VDP1_SPANS=1
 CORE_PROFILE_OPTION += --vdp1-spans
 endif
 
-# Release (0.3.0): the option set tested on the console (game build 76, with
-# the menu). Each option is described in docs/build.md; the diagnostic ones
+# Release (0.6.0): the option set tested on the console (game build 109, with
+# the menu; 0.3.0 began this with build 76). Each option is described in docs/build.md; the diagnostic ones
 # write nothing unless the log is turned on in Settings.
 # CAFEGLSL=<glslcompiler>: shader compiler outside this workspace (tools/cafeglsl).
-RELEASE_OPTIONS := BIOS_PROBE=38 MATCH_TRACE=1 PLAN_RUNS=1 COMPOSE_SPANS=1 VDP1_LINES=1 VDP1_SPANS=1 FAST_RAM=1 TILE_LINKS=1 CELL_MEMO=1 FRAME_SKIP=1 LOG_BATCH=1 DELAY_LOOPS=1 SPRITE_DIRECT=1 VRAM_TRACK=1 SETA_FASTPATH=1 SETA_DEVICE_READ=1 SCU_DMA_IDLE=1 LOG_ROTATE=1 PRESENT_ASYNC=1 DELAY_SLICE=1 SETA_LINKS=1 QUAD_TABLES=1 LOG_UDP_FALLBACK=1 CELL_PAGES=1 SOUND=1 CDDA_RESET=1 CELL_NAMES=1 CS2_WORD_DATA=1 CACHE_PURGE4=1 SETA_LDC_IRQ=1 SETA_CYCLES=1 SCSP_EGHOLD=1 SCU_DSP_IDLE=1 DSP_IDLE_DMA=1 VDP1_FIELD_SKIP=1 VG_CORE0=1 SOUND_STEAL=1 SOUND_DIRECT=1 VDP2_BYTE_WRITE=1 SPRITE_LINE_PRIO=1 POLL_LOOPS=1 CART_AUTO=1 VDP2_REJECTS=1 VDP1_ASYNC=1 VDP1_LANES=1 VDP1_DRAW_ON_SWAP=1 CD_SEEK_FAD=1 VDP1_DIRTY=1 SH2_BOOST=1 SETA_STORE_RUNS=1 VDP2_GPU=1 IDLE_LOOPS=1 VDP1_EXACT=1 SOUND_CORE=1 SETA_CODE_MAP=1 CD_SEEK=1 DISC_AHEAD=1 SCU_DMA_FAST=1 SCU_DSP_DMA_NOW=1 LOG_WORKER=1 CORE_LOAD=1 LOOP_COSTS=1 VG_ASYNC=1 GUI=1 SCSP_IRQ_LEVEL=1 SCSP_DSP=1 VG_SPLIT=1 SCSP_REG_BE=1 SCSP_TRACE=1 SETA_WAITS=1 POLL_COUNT=1 VDP1_SWAP_JOIN=1 PAUSE_DUMP=1 DISC_CHD=1 USB_FAT=1 SETA_CODE_FINE=1 PC_SAMPLE=1 IDLE_WRITES=1 VDP1_BUDGET=1 VDP1_LATE_READ=1 VDP2_VBLANK_LINES=1
+RELEASE_OPTIONS := BIOS_PROBE=38 MATCH_TRACE=1 PLAN_RUNS=1 COMPOSE_SPANS=1 VDP1_LINES=1 VDP1_SPANS=1 FAST_RAM=1 TILE_LINKS=1 CELL_MEMO=1 FRAME_SKIP=1 LOG_BATCH=1 DELAY_LOOPS=1 SPRITE_DIRECT=1 VRAM_TRACK=1 SETA_FASTPATH=1 SETA_DEVICE_READ=1 SCU_DMA_IDLE=1 LOG_ROTATE=1 PRESENT_ASYNC=1 DELAY_SLICE=1 SETA_LINKS=1 QUAD_TABLES=1 LOG_UDP_FALLBACK=1 CELL_PAGES=1 SOUND=1 CDDA_RESET=1 CELL_NAMES=1 CS2_WORD_DATA=1 CACHE_PURGE4=1 SETA_LDC_IRQ=1 SETA_CYCLES=1 SCSP_EGHOLD=1 SCU_DSP_IDLE=1 DSP_IDLE_DMA=1 VDP1_FIELD_SKIP=1 VG_CORE0=1 SOUND_STEAL=1 SOUND_DIRECT=1 VDP2_BYTE_WRITE=1 SPRITE_LINE_PRIO=1 POLL_LOOPS=1 CART_AUTO=1 VDP2_REJECTS=1 VDP1_ASYNC=1 VDP1_LANES=1 VDP1_DRAW_ON_SWAP=1 CD_SEEK_FAD=1 VDP1_DIRTY=1 SH2_BOOST=1 SETA_STORE_RUNS=1 VDP2_GPU=1 IDLE_LOOPS=1 VDP1_EXACT=1 SOUND_CORE=1 SETA_CODE_MAP=1 CD_SEEK=1 DISC_AHEAD=1 SCU_DMA_FAST=1 SCU_DSP_DMA_NOW=1 LOG_WORKER=1 CORE_LOAD=1 LOOP_COSTS=1 VG_ASYNC=1 GUI=1 SCSP_IRQ_LEVEL=1 SCSP_DSP=1 VG_SPLIT=1 SCSP_REG_BE=1 SCSP_TRACE=1 SETA_WAITS=1 POLL_COUNT=1 VDP1_SWAP_JOIN=1 DISC_CHD=1 USB_FAT=1 SETA_CODE_FINE=1 PC_SAMPLE=1 IDLE_WRITES=1 VDP1_BUDGET=1 VDP1_LATE_READ=1 VDP2_VBLANK_LINES=1 SCU_BUS_WAIT=1 SCU_CBUS_HALT=1 SCU_DSP_SYNC=1 SCSP_LERP=1 SCSP_LOOP_EXACT=1 SCSP_OUT_LEVEL=1 VDP2_LINE_SCROLL=1 VDP2_COEF_CRAM=1 SCU_DSP_LOOP_EXACT=1 SCSP_FNS_BIT10=1 SOUND_DIRECT_DEEP=1 SAVE_PER_GAME=1 BACKUP_CART=1 DISC_M3U=1 CS2_SOFT_RESET=1 FETCH_SOUND_RAM=1 SOUND_CATCHUP=1 VDP1_ERASE_EXACT=1 SETA_ARENA16=1 SETA_REUSE=1 SINIT_PENDING=1 CACHE_RAM_FETCH=1 SCU_DMA_BUS_CHECK=1 SOUND_YIELD=1 SETA_VERSIONS=1 VDP1_LANE_SPAN=1 SOUND_HELPER=1 VG_SOUND_DRAIN=1 RESET_TRACE=1 SH2_DMA_AHEAD=1 SOUND_POSTED_WRITES=1 SOUND_PIPELINE=1 INTERLACE_FIELD=1 M68K_FAST_MEM=1 M68K_SCAN_FOLD=1 SCSP_DSP_FAST=1 VDP1_MID=1 POLL_MEMO=1 SCU_DMA_DIRECT=1
 .PHONY: release
 release:
-	$(MAKE) $(RELEASE_OPTIONS) BUILD=build-wiiu-release DIST_SD=dist-release/sd BUILD_PROFILE=release-0.5.0
+	$(MAKE) $(RELEASE_OPTIONS) BUILD=build-wiiu-release DIST_SD=dist-release/sd BUILD_PROFILE=release-0.6.0
 
 ifeq ($(GUI),1)
 $(BUILD)/src/net/https.o: CPPFLAGS += $(MBEDTLS_FLAGS)

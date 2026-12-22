@@ -8,7 +8,7 @@ background layers are drawn by the Wii U GPU, and the emulator spreads its
 work over all three CPU cores: the SH-2 CPUs on one, sound (SCSP + 68000) on
 another, video preparation on the third.
 
-> **Status: early, experimental (v0.5.0).** Many games run at full speed on a
+> **Status: early, experimental (v0.6.0).** Many games run at full speed on a
 > real Wii U, others are still slow or show glitches. See
 > [Game status](#game-status) and [Known issues](#known-issues).
 
@@ -37,9 +37,9 @@ another, video preparation on the third.
    regions the disc accepts and the BIOS files you have.
 3. Put your games anywhere on the SD card, for example
    `sd:/mercurygx2/games/<game>/<game>.cue`. Subfolders are searched.
-   Games can also be on a FAT32 USB drive (connected before starting
-   MercuryGX2, MBR or no partition table, 512-byte sectors): choose
-   **USB drive** in the games folder screen. Saves, covers and settings stay
+   Games can also be on a FAT32 USB drive in either port (connected before
+   starting MercuryGX2, MBR or no partition table, 512-byte sectors): choose
+   **USB drive** or **USB drive 2** in the games folder screen. Saves, covers and settings stay
    on the SD card.
 4. Start MercuryGX2 from the Wii U menu. On the first run it asks for the
    games folder; you can change it later in **Settings**.
@@ -51,8 +51,15 @@ tags are tolerated). You can also put your own PNG
 or JPEG named like the `.cue` file (or the product code, for example
 `T-10627G.png`) in `sd:/mercurygx2/covers/`.
 
-**Saves:** the Saturn's internal backup memory (where games save) is kept in
-`sd:/mercurygx2/saves/backup.bin`.
+**Saves:** each game has its own Saturn backup memory in
+`sd:/mercurygx2/saves/<game>.bkr`. On a game's first start it is a copy of
+the shared `backup.bin` used before 0.6.0. Games that do not use a RAM
+cartridge also get a 4 Mbit backup memory cartridge (`<game>.bcr`).
+
+**Multi-disc games:** put an `.m3u` playlist (one disc file per line) next
+to the discs. The game shows once in the list, starts from disc 1 and keeps
+one save for all its discs. Choose **Disc** in the pause screen to change
+discs.
 
 ## Using it
 
@@ -87,7 +94,8 @@ works in the menus.
 
 **In a game**, press **−** or touch the GamePad screen to pause (**L3 + R3**
 also works; the touch can be turned off in Settings). From the pause screen you can resume (**B** or **−**), change the
-screen, frameskip or controller layout, or go back to the list.
+screen, frameskip, controller layout or disc (multi-disc games), or go back
+to the list.
 
 **Controls** (GamePad or Pro Controller 1), by default:
 
@@ -142,6 +150,16 @@ Tested on a real Wii U (no frameskip):
 | Astal | Runs |
 | Mortal Kombat Trilogy | Good |
 | Gex | Good |
+| Deep Fear | Good |
+| Mr. Bones | Runs |
+| Sexy Parodius | Good |
+| X-Men: Children of the Atom | Good |
+| X-Men vs. Street Fighter | Good |
+| Vampire Savior | Good |
+| Pandemonium! | Full speed |
+| Tomb Raider | Good |
+| Clockwork Knight 2 | Good |
+| Burning Rangers | Playable; around 40–45 fps in play |
 
 Other games are untested. Reports are welcome: turn on the diagnostic log,
 play until the problem shows, and attach `logs/diagnostic.log`.
@@ -151,9 +169,9 @@ Not done yet: save states, managing saves from the menu, a second player.
 ## Known issues
 
 - **Marvel Super Heroes vs. Street Fighter:** fights run at about 55 fps
-  (the emulated main SH-2 and the SCU DSP fill one Wii U core); a few
-  sprite pieces on Zangief's chest can show wrong for a moment.
-- **Fighters Megamix:** the intro video is broken in its lower part.
+  (the emulated main SH-2 and the SCU DSP fill one Wii U core).
+- **Burning Rangers:** about 40–45 fps in play; the two emulated SH-2 CPUs
+  fill one Wii U core.
 - **3D games (Sega Rally, Panzer Dragoon, NiGHTS):** the emulated SH-2 CPUs
   or the VDP1 drawing are the limit; below full speed the game itself runs
   slower (no frame skipping by default).

@@ -13,7 +13,15 @@ typedef struct {
     uint64_t reads, failures;
 } MgxDiscStats;
 void mgx_disc_stats(MgxDiscStats *out);
+#ifdef MERCURYGX2_DISC_AHEAD
+/* 0.5.1: end the read-ahead thread now (the core stop, before any free). */
+void mgx_disc_quiesce(void);
+#endif
 const char *mgx_disc_error(void);
+#ifdef MERCURYGX2_DISC_M3U
+/* 102: 1 = lid open (status 3 to the CD block) until the next image opens. */
+void mgx_disc_set_tray(int open);
+#endif
 #ifdef MERCURYGX2_DISC_CHD
 /* 0.3.1: first 256 bytes of user data of a CHD's first data track (IP.BIN), own reader. */
 int mgx_chd_ip(const char *path,unsigned char out[256]);

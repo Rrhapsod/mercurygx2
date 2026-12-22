@@ -85,6 +85,7 @@
 !/src/core/integration/vdp_tile_links.inc
 !/src/core/integration/video_cost.h
 !/src/core/integration/video_workers.h
+!/src/core/seta/arena_size.h
 !/src/core/seta/compiler.c
 !/src/core/seta/compiler.h
 !/src/core/seta/emit_ppc.inc

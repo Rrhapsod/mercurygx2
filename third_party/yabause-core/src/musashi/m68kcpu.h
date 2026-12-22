@@ -1050,6 +1050,32 @@ INLINE uint m68ki_read_imm_32(void)
  * These functions will also check for address error and set the function
  * code if they are enabled in m68kconf.h.
  */
+#if defined(MERCURYGX2_M68K_FAST_MEM) && !defined(MGX68K_FAST_MEM_DONE)
+#define MGX68K_FAST_MEM_DONE /* this part of the header can be read twice */
+/* 111: sound RAM accesses (below 0x100000, 512 KiB mirrored) read and write
+ * the array directly, exactly as scsp.c's c68k_byte/word_read/write do it
+ * through the core's function pointers (T2 layout: words in host order,
+ * bytes ^1 on little-endian hosts). The memory observer they also call has
+ * no sound RAM domain (it does nothing there). SCSP registers and the rest
+ * keep the calls. The sound job runs the 68000 for every line; the two
+ * indirect calls per access were a large part of it. */
+extern unsigned char *SoundRam;
+#if defined(WORDS_BIGENDIAN) || defined(__BIG_ENDIAN__) || (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+#define MGX68K_B(a) (a) /* core.h: WORDS_BIGENDIAN follows __BIG_ENDIAN__ */
+#else
+#define MGX68K_B(a) ((a) ^ 1)
+#endif
+INLINE uint mgx68k_r8(uint a) {return a < 0x100000 ? SoundRam[MGX68K_B(a & 0x7FFFF)] : m68k_read_memory_8(a);}
+INLINE uint mgx68k_r16(uint a) {return a < 0x100000 ? *(const unsigned short *)(SoundRam + (a & 0x7FFFF)) : m68k_read_memory_16(a);}
+INLINE void mgx68k_w8(uint a, uint v) {if (a < 0x100000) SoundRam[MGX68K_B(a & 0x7FFFF)] = (unsigned char)v; else m68k_write_memory_8(a, v);}
+INLINE void mgx68k_w16(uint a, uint v) {if (a < 0x100000) *(unsigned short *)(SoundRam + (a & 0x7FFFF)) = (unsigned short)v; else m68k_write_memory_16(a, v);}
+#define m68k_read_memory_8(a) mgx68k_r8(a)
+#define m68k_read_memory_16(a) mgx68k_r16(a)
+#define m68k_read_memory_32(a) ((mgx68k_r16(a) << 16) | mgx68k_r16((a) + 2))
+#define m68k_write_memory_8(a, v) mgx68k_w8((a), (v))
+#define m68k_write_memory_16(a, v) mgx68k_w16((a), (v))
+#define m68k_write_memory_32(a, v) do { const uint mgx_a_ = (a), mgx_v_ = (v); mgx68k_w16(mgx_a_, mgx_v_ >> 16); mgx68k_w16(mgx_a_ + 2, mgx_v_ & 0xffff); } while (0)
+#endif
 INLINE uint m68ki_read_8_fc(uint address, uint fc)
 {
 	m68ki_set_fc(fc); /* auto-disable (see m68kcpu.h) */

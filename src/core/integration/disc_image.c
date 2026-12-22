@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "disc_image.h"
 #include "cdbase.h"
+#include "boot_checkpoint.h"
 #include <ctype.h>
 #include <limits.h>
 #include <stdio.h>
@@ -331,10 +332,18 @@ static int open_chd(const char *path) {
     return 0;
 }
 #endif
+#ifdef MERCURYGX2_DISC_M3U
+/* 102: lid open (disc change): the CD block polls the status and reports
+   the tray open; inserting the next image (init_image) closes it. */
+static int tray_open;
+#endif
 static int init_image(const char *path) {
     FILE *cue;
     const char *ext;
     close_image();memset(&stats,0,sizeof(stats));error[0]=0;
+#ifdef MERCURYGX2_DISC_M3U
+    tray_open=0;
+#endif
     if(!path || !*path)return 0;
     ext=strrchr(path,'.');
     if(strlen(path)>=PATH_BYTES || !ext)return fail("SELECT A CUE, ISO OR CHD IMAGE");
@@ -356,7 +365,12 @@ static int init_image(const char *path) {
 #endif
     return 0;
 }
+#ifdef MERCURYGX2_DISC_M3U
+void mgx_disc_set_tray(int open) {tray_open=open!=0;}
+static int status_image(void) { return tray_open?3:stats.mounted?0:2; }
+#else
 static int status_image(void) { return stats.mounted?0:2; }
+#endif
 static s32 toc_image(u32 *out) {
     unsigned i;
     if(!out || !stats.mounted)return 0;
@@ -457,8 +471,16 @@ static int ahead_live,ahead_quit,ahead_want;
 static FILE *ahead_fps[MAX_TRACKS];
 static long ahead_pos[MAX_TRACKS];
 static uint64_t ahead_hits,ahead_misses;
+/* 94: where the reader is (1 waiting, 2 reading the SD, 3 storing) and the
+ * FAD it reads, for the stop log; a reader that did not end in time is left
+ * running with its files open (ahead_orphan) until it is seen terminated. */
+static volatile int ahead_phase;
+static volatile u32 ahead_at;
 #ifdef __WIIU__
+static int ahead_orphan;
 #include <coreinit/thread.h>
+#include <coreinit/time.h>
+#include <whb/log.h>
 #include <coreinit/mutex.h>
 #include <coreinit/condition.h>
 #include <coreinit/core.h>
@@ -486,11 +508,13 @@ static unsigned char ahead_tmp[AHEAD_CHUNK][SECTOR_BYTES];
 static void ahead_loop(void) {
     AHEAD_LOCK();
     for(;;) {
+        ahead_phase=1;
         while(!ahead_quit && (!ahead_want || ahead_count==AHEAD_SLOTS || ahead_base+ahead_count>=stats.leadout))AHEAD_WAIT();
         if(ahead_quit)break;
         const unsigned gen=ahead_gen,have=ahead_count;
         const u32 next=ahead_base+have;
         unsigned n=AHEAD_SLOTS-have;if(n>AHEAD_CHUNK)n=AHEAD_CHUNK;
+        ahead_at=next;ahead_phase=2;
         AHEAD_UNLOCK();
         signed char res[AHEAD_CHUNK];
         #ifdef MERCURYGX2_DISC_CHD
@@ -499,6 +523,7 @@ static void ahead_loop(void) {
         for(unsigned k=0;k<n;++k)res[k]=(signed char)sector_fetch(next+k,ahead_tmp[k],ahead_fps,ahead_pos,NULL);
 #endif
         AHEAD_LOCK();
+        ahead_phase=3;
         if(gen==ahead_gen && ahead_base+ahead_count==next) {
             for(unsigned k=0;k<n && ahead_count<AHEAD_SLOTS;++k) {
                 const unsigned slot=(ahead_head+ahead_count)%AHEAD_SLOTS;
@@ -515,17 +540,36 @@ static void *ahead_entry(void *unused) {(void)unused;ahead_loop();return NULL;}
 #endif
 #ifdef __WIIU__
 void mgx_core_load_register(void *thread,unsigned core) __attribute__((weak)); /* core_load.cpp (CORE_LOAD builds) */
+void mgx_guard_thread(void *thread) __attribute__((weak)); /* storage.cpp (LOG_WORKER builds) */
 #endif
 static void ahead_start(void) {
     unsigned i;
     if(ahead_live)return;
+#ifdef __WIIU__
+    if(ahead_orphan) { /* the reader left by a stop that timed out */
+        if(!OSIsThreadTerminated(&ahead_thread)) {WHBLogPrintf("DISC AHEAD off: the previous reader is still running");return;}
+        {int r=0;OSJoinThread(&ahead_thread,&r);}
+        for(i=0;i<MAX_TRACKS;++i)if(ahead_fps[i]) {fclose(ahead_fps[i]);ahead_fps[i]=NULL;}
+#ifdef MERCURYGX2_DISC_CHD
+        chd_close(&chd_ahead);
+#endif
+        ahead_orphan=0;WHBLogPrintf("DISC AHEAD previous reader ended");
+    }
+#endif
 #ifdef MERCURYGX2_DISC_CHD
     if(chd_image) {if(chd_open(&chd_ahead,chd_path))return;} /* its own reader; no FILE per track */
     else
 #endif
     for(i=0;i<stats.files;++i) {
         ahead_fps[i]=fopen(file_paths[i],"rb");ahead_pos[i]=-1;
-        if(!ahead_fps[i]) {while(i--) {fclose(ahead_fps[i]);ahead_fps[i]=NULL;}return;}
+        if(!ahead_fps[i]) {
+#ifdef __WIIU__
+            /* 94: Fighters Megamix (42 files) never had read-ahead in 93 */
+            WHBLogPrintf("DISC AHEAD off: second open failed at file %u of %u",i+1,(unsigned)stats.files);
+#endif
+            while(i--) {fclose(ahead_fps[i]);ahead_fps[i]=NULL;}
+            return;
+        }
         setvbuf(ahead_fps[i],NULL,_IOFBF,64*1024);
     }
     ahead_base=150;ahead_head=ahead_count=0;ahead_gen=0;ahead_quit=0;ahead_want=0;ahead_hits=ahead_misses=0;
@@ -538,6 +582,7 @@ static void ahead_start(void) {
         OSSetThreadName(&ahead_thread,"MercuryGX2 disc");
         OSResumeThread(&ahead_thread);
         if(mgx_core_load_register)mgx_core_load_register(&ahead_thread,target);
+        if(mgx_guard_thread)mgx_guard_thread(&ahead_thread);
     }
 #else
     {const char *off=getenv("MGX_DISC_AHEAD");if(off && !atoi(off))goto fail;}
@@ -555,7 +600,32 @@ static void ahead_stop(void) {
     if(!ahead_live)return;
     AHEAD_LOCK();ahead_quit=1;AHEAD_SIGNAL();AHEAD_UNLOCK();
 #ifdef __WIIU__
-    {int r=0;OSJoinThread(&ahead_thread,&r);}
+    /* 94: physical 93 froze once here (Guardian Heroes, back to the list
+       after a long game; last line core.stop.sh2). Wait with a limit; log
+       the reader and every thread, and if it never ends leave it running
+       (files, stack and ring stay untouched) instead of freezing the console. */
+    {   const OSTime t0=OSGetSystemTime();unsigned dumps=0;
+        for(;;) {
+            if(OSIsThreadTerminated(&ahead_thread))break;
+            const unsigned ms=(unsigned)OSTicksToMilliseconds(OSGetSystemTime()-t0);
+            if((ms>=500 && dumps==0) || (ms>=2500 && dumps==1)) {
+                WHBLogPrintf("DISC AHEAD STOP waiting ms=%u phase=%d fad=%u state=%u prio=%d core_ms=%llu",ms,ahead_phase,
+                    (unsigned)ahead_at,(unsigned)ahead_thread.state,(int)ahead_thread.priority,
+                    (unsigned long long)(ahead_thread.coreTimeConsumedNs/1000000u));
+#ifdef MERCURYGX2_BOOT_CHECKPOINTS
+                mgx_thread_dump(dumps?"disc stop 2.5 s":"disc stop 0.5 s");
+#endif
+                ++dumps;
+            }
+            if(ms>=3000) {
+                WHBLogPrintf("DISC AHEAD STOP timeout: reader left running, read-ahead off until it ends");
+                ahead_orphan=1;ahead_live=0;return;
+            }
+            OSSleepTicks(OSMillisecondsToTicks(2));
+        }
+        {int r=0;OSJoinThread(&ahead_thread,&r);}
+        if(dumps)WHBLogPrintf("DISC AHEAD STOP ended late ms=%u",(unsigned)OSTicksToMilliseconds(OSGetSystemTime()-t0));
+    }
 #else
     pthread_join(ahead_thread,NULL);
 #endif
@@ -564,6 +634,7 @@ static void ahead_stop(void) {
 #ifdef MERCURYGX2_DISC_CHD
     chd_close(&chd_ahead);
 #endif
+    MGX_BOOT_CHECKPOINT("core.stop.disc.reader",0);
 }
 /* Window starts at fad (caller holds the lock). */
 static void ahead_reset(u32 fad) {ahead_base=fad;ahead_head=0;ahead_count=0;++ahead_gen;ahead_want=1;AHEAD_SIGNAL();}
@@ -584,6 +655,9 @@ static int sector_image_ahead(u32 fad,void *buffer) {
     return sector_image_read(fad,buffer);
 }
 void mgx_disc_ahead_stats(uint64_t out[2]) {out[0]=ahead_hits;out[1]=ahead_misses;}
+/* 0.5.1 (round 103): the reader thread ends (or is left, after its time
+   limit) before the core frees anything; reads go to the drive directly. */
+void mgx_disc_quiesce(void) {ahead_stop();}
 #endif
 #ifdef MERCURYGX2_MATCH_TRACE
 #include "match_trace.h"
@@ -699,7 +773,9 @@ int mgx_cache_auto(const char *product) {
     return 0;
 }
 #endif
-CDInterface MercuryImageCD={CDCORE_ISO,"MercuryGX2 BINARY CUE",init_image,close_image,status_image,toc_image,toc10_image,sector_image,ahead_image};
+/* 0.5.1 (round 103): the close of the core stop (and of a disc change), with its own step */
+static void deinit_image(void) {close_image();MGX_BOOT_CHECKPOINT("disc.closed",0);}
+CDInterface MercuryImageCD={CDCORE_ISO,"MercuryGX2 BINARY CUE",init_image,deinit_image,status_image,toc_image,toc10_image,sector_image,ahead_image};
 #ifdef MERCURYGX2_DISC_CHD
 /* 0.3.1: the first 256 bytes of user data of a CHD's first data track (the
  * game list's IP.BIN fields), with a reader of its own: the drive (a game

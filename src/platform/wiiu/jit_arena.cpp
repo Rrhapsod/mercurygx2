@@ -22,7 +22,7 @@ void barrier() {
 }
 }
 extern "C" void *mgx_jit_arena_open(size_t bytes,unsigned *core) {
-    if(arena || !core || !bytes || bytes>8*1024*1024)return nullptr;
+    if(arena || !core || !bytes || bytes>16*1024*1024)return nullptr;
     const auto allowed=OSGetCodegenCore();
     *core=allowed;
     if(allowed!=OSGetCoreId())return nullptr;

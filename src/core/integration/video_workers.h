@@ -13,6 +13,8 @@ typedef struct MgxVideoWorkersStats {
 } MgxVideoWorkersStats;
 int mgx_video_workers_init(void);
 void mgx_video_workers_shutdown(void);
+/* 0.5.1: end the jobs in flight (core stop, before anything is freed). */
+void mgx_video_workers_quiesce(void);
 void mgx_video_parallel(MgxVideoJob job,void *context);
 /* Physical scanline ranges have even boundaries, preserving both fields. */
 void mgx_video_row_range(unsigned height,unsigned *begin,unsigned *end);
@@ -50,6 +52,8 @@ void mgx_async_set_split(unsigned split);
  * on, row_range() returns it and parallel_active() is true. */
 void mgx_async_set_rows(int on,unsigned begin,unsigned end);
 unsigned mgx_async_last_us(unsigned slot);
+/* 108 (VDP1_LANE_SPAN): last job's time from the owner's submission to its end. */
+unsigned mgx_async_last_span_us(unsigned slot);
 void mgx_async_barrier_reset(void);
 void mgx_async_barrier_signal(int which);
 void mgx_async_barrier_wait(int which);

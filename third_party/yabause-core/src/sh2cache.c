@@ -38,6 +38,9 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 #include "vdp1.h"
 #include "assert.h"
 #include "scsp.h"
+#ifdef MERCURYGX2_SOUND_POSTED_WRITES
+void MgxSoundDmaSync(void); /* scsp.c */
+#endif
 #include "scu.h"
 #include "ygr.h"
 #include "cs1.h"
@@ -540,9 +543,18 @@ void cache_memory_write_l(SH2_struct *sh, cache_enty * ca, u32 addr, u32 val){
 	}
 }
 
+#ifdef MERCURYGX2_SCU_BUS_WAIT
+extern void ScuBusWait(void);
+#endif
 u32 sh2_cache_refill_read(SH2_struct *sh, u32 addr)
 {
    addr &= 0xfffffff;
+#ifdef MERCURYGX2_SCU_BUS_WAIT
+   /* round 99: cached refills from the A-bus/B-bus wait for a running SCU
+      DMA like the uncached accesses (memory.c MgxBusWaitWrap) */
+   if ((addr >= 0x2000000 && addr <= 0x58fffff) || (addr >= 0x5a00000 && addr <= 0x5fbffff))
+      ScuBusWait();
+#endif
 
    if (addr <= 0x00fffff)
    {
@@ -602,6 +614,9 @@ u32 sh2_cache_refill_read(SH2_struct *sh, u32 addr)
    else if (addr >= 0x5a00000 && addr <= 0x5afffff)
    {
       //sound ram
+#ifdef MERCURYGX2_SOUND_POSTED_WRITES
+      MgxSoundDmaSync(); /* 110: jobs done and posted SH-2 writes applied first */
+#endif
       return SoundRamReadLong(addr);
    }
    else if (addr >= 0x5b00000 && addr <= 0x5bfffff)

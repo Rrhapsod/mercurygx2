@@ -227,6 +227,17 @@ static u32 FASTCALL FetchVram(SH2_struct *sh, u32 addr)
 }
 
 
+#ifdef MERCURYGX2_FETCH_SOUND_RAM
+/* MercuryGX2 0.5.1 (round 105): the SH-2 fetches from any bus; X-Men:
+   Children of the Atom loads SH-2 code into sound RAM and calls it with
+   TRAPA #0x3E (target 0x05A77100). Unmapped here, the fetch returned 0xFFFF:
+   invalid opcode. Read as a data access of the same address (B-bus). */
+static u32 FASTCALL FetchSoundRam(SH2_struct *sh, u32 addr)
+{
+  return MappedMemoryReadWordNocache(sh, addr);
+}
+#endif
+
 //////////////////////////////////////////////////////////////////////////////
 
 static u32 FASTCALL FetchInvalid(UNUSED SH2_struct *sh, UNUSED u32 addr)
@@ -239,6 +250,16 @@ static u32 FASTCALL FetchInvalid(UNUSED SH2_struct *sh, UNUSED u32 addr)
 #include "core/integration/sh2_block_source.inc"
 #ifdef MERCURYGX2_BLOCK_JIT
 #include "core/integration/sh2_blocks.inc"
+#endif
+
+#ifdef MERCURYGX2_CACHE_RAM_FETCH
+/* 108: with the cache model off (Seta), code in the cache data array
+ * (0xC0000000-0xDFFFFFFF, cache used as RAM) was fetched through the fetch
+ * table at index 0, i.e. from the BIOS, while data reads and writes there
+ * already reach DataArray (memory.c). Mr. Bones' slave decoder runs there. */
+#define MGX_FETCH_NOCACHE(sh,a) (((a) >> 29) == 6 ? DataArrayReadWord((sh), (a)) : ((fetchfunc *)(sh)->fetchlist)[((a) >> 20) & 0x0FF]((sh), (a)))
+#else
+#define MGX_FETCH_NOCACHE(sh,a) (((fetchfunc *)(sh)->fetchlist)[((a) >> 20) & 0x0FF]((sh), (a)))
 #endif
 
 static void FASTCALL SH2delay(SH2_struct * sh, u32 addr)
@@ -257,7 +278,7 @@ static void FASTCALL SH2delay(SH2_struct * sh, u32 addr)
    }
    else
    {
-      sh->instruction = ((fetchfunc *)sh->fetchlist)[(addr >> 20) & 0x0FF](sh, addr);
+      sh->instruction = MGX_FETCH_NOCACHE(sh, addr);
    }
 
    // Execute it
@@ -270,6 +291,24 @@ static void FASTCALL SH2delay(SH2_struct * sh, u32 addr)
 
 //////////////////////////////////////////////////////////////////////////////
 
+#ifdef MERCURYGX2_SCSP_KEYLOG
+/* diagnosis (round 105): MGX_PC_RING=1: the last 512 non-sequential PCs per
+ * CPU (interpreter), printed with an invalid opcode */
+static u32 mgx_ring[2][512][2]; static unsigned mgx_ring_n[2]; static u32 mgx_ring_last[2]; static int mgx_ring_on = -1;
+static void mgx_ring_note(SH2_struct *c) {
+   const int i = c->isslave != 0;
+   if (mgx_ring_on < 0) mgx_ring_on = getenv("MGX_PC_RING") != NULL;
+   if (!mgx_ring_on) return;
+   if (c->regs.PC != mgx_ring_last[i] + 2) { const unsigned k = mgx_ring_n[i]++ & 511; mgx_ring[i][k][0] = mgx_ring_last[i]; mgx_ring[i][k][1] = c->regs.PC; }
+   mgx_ring_last[i] = c->regs.PC;
+}
+static void mgx_ring_dump(SH2_struct *c) {
+   const int i = c->isslave != 0; unsigned k;
+   if (mgx_ring_on <= 0) return;
+   for (k = mgx_ring_n[i] > 512 ? mgx_ring_n[i] - 512 : 0; k < mgx_ring_n[i]; k++)
+      fprintf(stderr, "PCRING %s %08x -> %08x\n", i ? "S" : "M", (unsigned)mgx_ring[i][k & 511][0], (unsigned)mgx_ring[i][k & 511][1]);
+}
+#endif
 static void FASTCALL SH2undecoded(SH2_struct * sh)
 {
    int vectnum;
@@ -280,6 +319,11 @@ static void FASTCALL SH2undecoded(SH2_struct * sh)
          return;
    }
 
+#ifdef MERCURYGX2_SCSP_KEYLOG
+   if (mgx_ring_on > 0) fprintf(stderr, "UNDECODED %s pc=%08x instr=%04x mem=%04x sr=%08x r15=%08x cache=%d\n", sh->isslave ? "S" : "M", (unsigned)sh->regs.PC, (unsigned)sh->instruction,
+      (unsigned)MappedMemoryReadWordNocache(sh, sh->regs.PC), (unsigned)sh->regs.SR.all, (unsigned)sh->regs.R[15], (int)yabsys.sh2_cache_enabled);
+   mgx_ring_dump(sh);
+#endif
    YabSetError(YAB_ERR_SH2INVALIDOPCODE, sh);      
 
    // Save regs.SR on stack
@@ -2815,6 +2859,11 @@ int SH2InterpreterInit(enum SHMODELTYPE model, SH2_struct *msh, SH2_struct *ssh)
             case 0x05c: // Fighting Viper
                msh->fetchlist[i] = ssh->fetchlist[i] = FetchVram;
                break;
+#ifdef MERCURYGX2_FETCH_SOUND_RAM
+            case 0x05a: // Sound RAM (X-Men: Children of the Atom)
+               msh->fetchlist[i] = ssh->fetchlist[i] = FetchSoundRam;
+               break;
+#endif
             case 0x060: // High Work Ram
             case 0x061: 
             case 0x062: 
@@ -2919,6 +2968,16 @@ static INLINE void SH2HandleInterrupts(SH2_struct *context)
          context->MappedMemoryWriteLong(context, context->regs.R[15], context->regs.PC);
          context->regs.SR.part.I = context->interrupts[context->NumberOfInterrupts-1].level;
          context->regs.PC = context->MappedMemoryReadLong(context, context->regs.VBR + (context->interrupts[context->NumberOfInterrupts-1].vector << 2));
+#ifdef MERCURYGX2_SCSP_KEYLOG
+         { /* diagnosis (round 105): MGX_IRQ_LOG=<frame>: interrupts taken from that frame on */
+           extern unsigned long long mercury_saturn_frames(void); static long from = -2;
+           if (from == -2) { const char *e = getenv("MGX_IRQ_LOG"); from = e ? atol(e) : -1; }
+           if (from >= 0 && (long)mercury_saturn_frames() >= from)
+              fprintf(stderr, "IRQ f=%llu %s level=%u vector=%02x vbr=%08x from=%08x to=%08x sr=%08x\n", mercury_saturn_frames(), context->isslave ? "S" : "M",
+                 (unsigned)context->interrupts[context->NumberOfInterrupts-1].level, (unsigned)context->interrupts[context->NumberOfInterrupts-1].vector,
+                 (unsigned)context->regs.VBR, (unsigned)context->MappedMemoryReadLong(context, context->regs.R[15]), (unsigned)context->regs.PC, (unsigned)context->regs.SR.all);
+         }
+#endif
          context->NumberOfInterrupts--;
          context->isIdle = 0;
          context->isSleeping = 0;
@@ -3003,7 +3062,7 @@ FASTCALL void SH2DebugInterpreterExec(SH2_struct *context, u32 cycles)
       }
       else
       {
-         context->instruction = ((fetchfunc *)context->fetchlist)[(context->regs.PC >> 20) & 0x0FF](context, context->regs.PC);
+         context->instruction = MGX_FETCH_NOCACHE(context, context->regs.PC);
       }
 
       SH2HandleBackTrace(context);
@@ -3075,10 +3134,13 @@ FASTCALL void SH2InterpreterExec(SH2_struct *context, u32 cycles)
       }
       else
       {
-         context->instruction = ((fetchfunc *)context->fetchlist)[(context->regs.PC >> 20) & 0x0FF](context, context->regs.PC);
+         context->instruction = MGX_FETCH_NOCACHE(context, context->regs.PC);
       }
 
       }
+#ifdef MERCURYGX2_SCSP_KEYLOG
+      mgx_ring_note(context);
+#endif
 #ifdef MERCURYGX2_PROBE_PC_TRACE
       mgx_probe_pc(context, context->regs.PC, context->instruction);
 #endif

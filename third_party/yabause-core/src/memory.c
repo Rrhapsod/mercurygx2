@@ -649,6 +649,63 @@ static void FillMemoryArea(SH2_struct *sh, unsigned short start, unsigned short 
 
 //////////////////////////////////////////////////////////////////////////////
 
+#ifdef MERCURYGX2_SCU_BUS_WAIT
+/* MercuryGX2 round 99: SH-2 accesses to the A-bus and B-bus areas wait for a
+ * running SCU DMA (scu.c ScuBusWait). The original handlers of pages
+ * 0x200-0x5FB of each SH-2 map are kept here and called after the check;
+ * the SCU register page 0x5FE and the work RAM are not wrapped. */
+#define MGX_BW_FIRST 0x200
+#define MGX_BW_PAGES (0x5FC - MGX_BW_FIRST)
+extern void ScuBusWait(void);
+static readbytefunc mgx_bw_rb[2][MGX_BW_PAGES];
+static readwordfunc mgx_bw_rw[2][MGX_BW_PAGES];
+static readlongfunc mgx_bw_rl[2][MGX_BW_PAGES];
+static writebytefunc mgx_bw_wb[2][MGX_BW_PAGES];
+static writewordfunc mgx_bw_ww[2][MGX_BW_PAGES];
+static writelongfunc mgx_bw_wl[2][MGX_BW_PAGES];
+#define MGX_BW_I(sh, a) [(sh) == SSH2][(((a) >> 16) & 0xFFF) - MGX_BW_FIRST]
+#ifdef MERCURYGX2_SCU_DMA_DIRECT
+/* Round 112: ScuBusWait returns at once unless the DMA in slot 0 is active;
+ * test that here and call it only then (about 14000 bus accesses a frame in
+ * Burning Rangers, mostly the SCU DMA's own writes). */
+extern const volatile int *const mgx_scu_slot0_status;
+#define MGX_BUS_WAIT() do { if (*mgx_scu_slot0_status == 3 /* DMA_ACTIVE */) ScuBusWait(); } while (0)
+#else
+#define MGX_BUS_WAIT() ScuBusWait()
+#endif
+static u8 FASTCALL MgxBwReadByte(SH2_struct *sh, u32 a) {MGX_BUS_WAIT();return mgx_bw_rb MGX_BW_I(sh, a)(sh, a);}
+static u16 FASTCALL MgxBwReadWord(SH2_struct *sh, u32 a) {MGX_BUS_WAIT();return mgx_bw_rw MGX_BW_I(sh, a)(sh, a);}
+static u32 FASTCALL MgxBwReadLong(SH2_struct *sh, u32 a) {MGX_BUS_WAIT();return mgx_bw_rl MGX_BW_I(sh, a)(sh, a);}
+static void FASTCALL MgxBwWriteByte(SH2_struct *sh, u32 a, u8 v) {MGX_BUS_WAIT();mgx_bw_wb MGX_BW_I(sh, a)(sh, a, v);}
+static void FASTCALL MgxBwWriteWord(SH2_struct *sh, u32 a, u16 v) {MGX_BUS_WAIT();mgx_bw_ww MGX_BW_I(sh, a)(sh, a, v);}
+static void FASTCALL MgxBwWriteLong(SH2_struct *sh, u32 a, u32 v) {MGX_BUS_WAIT();mgx_bw_wl MGX_BW_I(sh, a)(sh, a, v);}
+#ifdef MERCURYGX2_SCU_DMA_DIRECT
+/* The handler behind the bus-wait wrapper of this page (the wrapper itself
+ * for pages without one): for SCU DMA ticks while ScuBusWait has nothing to do. */
+writewordfunc MgxBwInnerWriteWord(SH2_struct *sh, u32 a)
+{
+   const writewordfunc f = sh->WriteWordList[(a >> 16) & 0xFFF];
+   return f == MgxBwWriteWord ? mgx_bw_ww MGX_BW_I(sh, a) : f;
+}
+#endif
+static void MgxBusWaitWrap(SH2_struct *sh, int cpu)
+{
+   int i;
+   for (i = 0; i < MGX_BW_PAGES; i++)
+   {
+      const int pg = MGX_BW_FIRST + i;
+      if (pg >= 0x590 && pg < 0x5A0) continue; /* between the buses */
+      if (sh->ReadByteList[pg] == MgxBwReadByte) continue; /* already wrapped */
+      mgx_bw_rb[cpu][i] = sh->ReadByteList[pg];  sh->ReadByteList[pg] = MgxBwReadByte;
+      mgx_bw_rw[cpu][i] = sh->ReadWordList[pg];  sh->ReadWordList[pg] = MgxBwReadWord;
+      mgx_bw_rl[cpu][i] = sh->ReadLongList[pg];  sh->ReadLongList[pg] = MgxBwReadLong;
+      mgx_bw_wb[cpu][i] = sh->WriteByteList[pg]; sh->WriteByteList[pg] = MgxBwWriteByte;
+      mgx_bw_ww[cpu][i] = sh->WriteWordList[pg]; sh->WriteWordList[pg] = MgxBwWriteWord;
+      mgx_bw_wl[cpu][i] = sh->WriteLongList[pg]; sh->WriteLongList[pg] = MgxBwWriteLong;
+   }
+}
+#endif
+
 void MappedMemoryInit(SH2_struct *msh2, SH2_struct *ssh2, SH2_struct *sh1)
 {
    SH2_struct *sh2[2] = { msh2, ssh2 };
@@ -793,6 +850,9 @@ void MappedMemoryInit(SH2_struct *msh2, SH2_struct *ssh2, SH2_struct *sh1)
                                            &Sh2HighWramMemoryWriteByte,
                                            &Sh2HighWramMemoryWriteWord,
                                            &Sh2HighWramMemoryWriteLong);
+#ifdef MERCURYGX2_SCU_BUS_WAIT
+      MgxBusWaitWrap(sh2[i], i);
+#endif
    }
 
    if (yabsys.use_cd_block_lle)

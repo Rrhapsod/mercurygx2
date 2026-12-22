@@ -154,6 +154,7 @@
 #define R_PERPIX 16
 #define R_SCREENOVER 17
 #define R_LINESCREEN 18
+#define R_COEFCRAM 19     /* 101: coefficient table in the color RAM (CRKTE) */
 /* compositor rows (display line) */
 #define C_BACK 0
 #define C_LS 1          /* line screens 1..3 at C_LS+0..2 */

@@ -116,31 +116,189 @@ static int mgx_snd_async, mgx_snd_busy, mgx_snd_in_job, mgx_snd_scu_req;
 static s32 mgx_snd_cycles, mgx_snd_job_cycles;
 static void M68KExecBody(s32 cycles);
 static void ScspExecBody(void);
+#ifdef MERCURYGX2_SOUND_POSTED_WRITES
+#ifndef MERCURYGX2_SOUND_CATCHUP
+#error SOUND_POSTED_WRITES needs SOUND_CATCHUP
+#endif
+/* 110: SH-2 (and SCU DMA) writes to sound RAM are posted, not synced.
+ * Burning Rangers (physical 103) writes up to ~1500 words of sound RAM a
+ * frame; each write in a new line waited for the line's job on the worker
+ * and then ran the whole line of 68000 cycles on the owner (SOUND_CATCHUP).
+ * A write now only records its address, value and the 68000 catch-up cycles
+ * it would have run (the line's pending cycles at the first write, 0 after)
+ * in a ring; the line's job (or the owner at its next synced sound access,
+ * or when the ring is full) runs them in the same order: 68000 catch-up,
+ * write, ..., then the line work. The sound side sees the same sequence as
+ * before. Only an SCSP interrupt request raised during those 68000 cycles
+ * reaches the SCU at the next sync (as for a job) instead of at the write.
+ * SH-2 reads still sync and apply the pending writes first. */
+extern int use_new_scsp;
+typedef struct { s32 cycles; u32 addr, val, size; } MgxSndWrite;
+#define MGX_SND_WR 8192 /* ring entries (power of two) */
+static MgxSndWrite mgx_snd_wr[MGX_SND_WR];
+static u32 mgx_snd_wr_head;  /* owner: next free entry (free-running index) */
+static u32 mgx_snd_wr_line;  /* owner: first entry of this line, not yet given to a job */
+static u32 mgx_snd_wr_floor; /* owner: first entry a posted job may still read (all
+                                jobs were done at the last full sync) */
+unsigned long long mgx_snd_posted_writes, mgx_snd_posted_flushes; /* stats */
+static void MgxSoundWritesRun(u32 beg, u32 end) /* mgx_snd_in_job set by the caller */
+{
+   for (; beg != end; beg++) {
+      const MgxSndWrite *w = &mgx_snd_wr[beg & (MGX_SND_WR - 1)];
+      if (w->cycles > 0) M68KExecBody(w->cycles);
+      if (w->size == 1) SoundRamWriteByte(w->addr, (u8)w->val);
+      else if (w->size == 2) SoundRamWriteWord(w->addr, (u16)w->val);
+      else SoundRamWriteLong(w->addr, w->val);
+   }
+}
+#ifdef MERCURYGX2_SOUND_PIPELINE
+/* 110: up to MGX_SND_DEPTH line jobs may be queued; the owner waits only
+ * for room, at its synced sound accesses (reads, SCSP registers, CD-DA,
+ * reset...) and at the end of each frame. Burning Rangers (physical 103):
+ * a line job (68000 + SCSP with its DSP) took about as long as an SH-2
+ * line, and the owner waited for the previous one at about half of all
+ * lines (~280 ms of each 1.3 s window). The jobs still run one at a time,
+ * in order, on the same state (sound_worker.c), so they compute the same.
+ * What a queue changes is when the owner sees an SCSP interrupt request to
+ * the SCU (raised at the next full sync instead of the next line), so lines
+ * queue only while MCIEB (the SCSP's main-CPU interrupt enables) was 0 at
+ * the owner's last look; otherwise each line syncs, as before. */
+#ifdef MERCURYGX2_SOUND_DEPTH64
+/* 113: Burning Rangers (physical 106): the owner waited for room ~120 times
+   a frame, ~45 us each (about one job), while the sound cores were a
+   quarter idle: in stretches of fast lines (both SH-2s folding their wait
+   loops) the owner posts faster than one thread runs the jobs, and 8 lines
+   of queue let it get only ~0.5 ms ahead. 64 lines let the jobs catch up
+   during the slow lines. Same jobs, same order, same state; synced
+   accesses and the frame end still wait for every job. */
+#define MGX_SND_DEPTH 64
+#else
+#define MGX_SND_DEPTH 8
+#endif
+unsigned long long mgx_snd_pipe_lines; /* stats: lines that did not sync */
+#else
+#define MGX_SND_DEPTH 1
+#endif
+/* Writes are posted (and lines queue) only while MCIEB was 0 at the owner's
+ * last look at the SCSP state (every job done): then no interrupt request
+ * to the SCU can come from the sound side, and the SH-2s see exactly what
+ * they saw with synced writes. A game that enables SCSP interrupts to the
+ * SH-2s (Guardian Heroes) keeps the synced path. Only if the 68000 itself
+ * enables them between two looks is a request seen later (counted). */
+static int mgx_snd_pipe_ok;
+#ifdef MERCURYGX2_SOUND_DEPTH64
+/* log: the owner's sound waits (us, count) by kind (0 frame end, 1 VDP2
+   describe drain, 2 SH-2/CD access or synced line, 3 SH-2 DMA/cache) and
+   the waits for room by line (16-line groups; 16 = lines 256 and up) */
+extern unsigned long long mgx_sound_worker_wait_total_us(void);
+unsigned long long mgx_snd_wait_kind_us[4], mgx_snd_wait_kind_n[4], mgx_snd_wait_room_us[17], mgx_snd_wait_room_n[17];
+static unsigned mgx_snd_wait_kind = 2;
+#define MGX_SND_WAIT_BEGIN() const unsigned long long mgx_w0_ = mgx_sound_worker_wait_total_us()
+#define MGX_SND_WAIT_END(us, n, k) do { const unsigned long long d_ = mgx_sound_worker_wait_total_us() - mgx_w0_; if (d_) { (us)[k] += d_; ++(n)[k]; } } while (0)
+#else
+#define MGX_SND_WAIT_BEGIN() ((void)0)
+#define MGX_SND_WAIT_END(us, n, k) ((void)0)
+#endif
+static unsigned MgxSoundMcieb(void);
+unsigned long long mgx_snd_late_reqs;
+typedef struct { s32 cycles; u32 wbeg, wend; } MgxSndJobSlot;
+static MgxSndJobSlot mgx_snd_slot[MGX_SND_DEPTH];
+static u32 mgx_snd_posted_n; /* line jobs posted (owner) */
+#endif
 static void MgxSoundJob(void)
 {
+#ifdef MERCURYGX2_SOUND_POSTED_WRITES
+#ifdef MERCURYGX2_SOUND_PIPELINE
+   const MgxSndJobSlot *j = &mgx_snd_slot[(mgx_snd_async ? mgx_sound_job_seq : mgx_snd_posted_n) % MGX_SND_DEPTH];
+#else
+   const MgxSndJobSlot *j = &mgx_snd_slot[0];
+#endif
+   mgx_snd_in_job = 1;
+   MgxSoundWritesRun(j->wbeg, j->wend);
+   ScspExecBody();
+   M68KExecBody(j->cycles);
+   mgx_snd_in_job = 0;
+#else
    mgx_snd_in_job = 1;
    ScspExecBody();
    M68KExecBody(mgx_snd_job_cycles);
    mgx_snd_in_job = 0;
+#endif
 }
 void MgxSoundSync(void)
 {
    if (mgx_snd_busy) {
       MGX_PROFILE_BEGIN(MGX_PERF_M68K); /* owner time spent waiting for the worker */
+#ifdef MERCURYGX2_SOUND_DEPTH64
+      MGX_SND_WAIT_BEGIN();
       mgx_sound_worker_wait();
+      MGX_SND_WAIT_END(mgx_snd_wait_kind_us, mgx_snd_wait_kind_n, mgx_snd_wait_kind);
+#else
+      mgx_sound_worker_wait();
+#endif
       MGX_PROFILE_END(MGX_PERF_M68K);
       mgx_snd_busy = 0;
    }
+#ifdef MERCURYGX2_SOUND_POSTED_WRITES
+   mgx_snd_wr_floor = mgx_snd_wr_line;
+   if (mgx_snd_scu_req && mgx_snd_pipe_ok) ++mgx_snd_late_reqs;
+   mgx_snd_pipe_ok = MgxSoundMcieb() == 0; /* every job is done: the owner's own view */
+#endif
    if (mgx_snd_scu_req) {
       mgx_snd_scu_req = 0;
       ScuSendSoundRequest();
    }
 }
+#ifdef MERCURYGX2_VG_SOUND_DRAIN
+/* 109: the posted job is finished (or run here when not started) before the
+ * owner submits the VDP2 describe parts: they run at the owner's priority on
+ * the sound workers' cores and froze a job started there for their whole
+ * length (~5 ms a frame in Burning Rangers), the owner spinning on it at its
+ * next sound access. Only the job's completion moves earlier: the SCU
+ * request it raises is still delivered at the next MgxSoundSync. */
+void MgxSoundDrain(void)
+{
+#ifdef MERCURYGX2_SOUND_DEPTH64
+   if (mgx_snd_busy) { MGX_SND_WAIT_BEGIN(); mgx_sound_worker_wait(); MGX_SND_WAIT_END(mgx_snd_wait_kind_us, mgx_snd_wait_kind_n, 1); }
+#else
+   if (mgx_snd_busy) mgx_sound_worker_wait();
+#endif
+}
+#endif
 void MgxSoundAddCycles(s32 cycles) { mgx_snd_cycles += cycles; }
+#ifdef MERCURYGX2_SOUND_SYNC_LOG
+static void MgxSoundSyncLine(void);
+#endif
 void MgxSoundLine(void)
 {
+#ifdef MERCURYGX2_SOUND_SYNC_LOG
+   MgxSoundSyncLine();
+#endif
+#ifdef MERCURYGX2_SOUND_PIPELINE
+   if (mgx_snd_pipe_ok) {
+#ifdef MERCURYGX2_SOUND_DEPTH64
+      if (mgx_snd_busy) {
+         MGX_SND_WAIT_BEGIN();
+         mgx_sound_worker_wait_room(MGX_SND_DEPTH); /* room for this job; no SCU delivery */
+         MGX_SND_WAIT_END(mgx_snd_wait_room_us, mgx_snd_wait_room_n, yabsys.LineCount >= 256 ? 16 : yabsys.LineCount >> 4);
+      }
+#else
+      if (mgx_snd_busy) mgx_sound_worker_wait_room(MGX_SND_DEPTH); /* room for this job; no SCU delivery */
+#endif
+      ++mgx_snd_pipe_lines;
+   } else
+#endif
    MgxSoundSync();
+#ifdef MERCURYGX2_SOUND_POSTED_WRITES
+   {  /* this line's posted writes and 68000 cycles go with its job */
+      MgxSndJobSlot *j = &mgx_snd_slot[++mgx_snd_posted_n % MGX_SND_DEPTH];
+      j->cycles = mgx_snd_cycles;
+      j->wbeg = mgx_snd_wr_line;
+      j->wend = mgx_snd_wr_line = mgx_snd_wr_head;
+   }
+#else
    mgx_snd_job_cycles = mgx_snd_cycles;
+#endif
    mgx_snd_cycles = 0;
    if (mgx_snd_async) {
       mgx_snd_busy = 1;
@@ -152,7 +310,130 @@ void MgxSoundLine(void)
    }
 }
 int MgxSoundAsync(void) { return mgx_snd_async; }
+#ifdef MERCURYGX2_SOUND_DEPTH64
+void MgxSoundSyncFrameEnd(void) { mgx_snd_wait_kind = 0; MgxSoundSync(); mgx_snd_wait_kind = 2; }
+#endif
+#ifdef MERCURYGX2_SOUND_CATCHUP
+/* 0.5.1 (round 105): before an SH-2 (or SMPC/CD) access to the sound side,
+ * the 68000 also runs the cycles of the slices already elapsed in this line,
+ * not only up to the end of the previous line. With whole-line 68000 bursts
+ * the sound CPU could stop in the middle of its command loop; the SH-2 then
+ * saw the command slot free, queued the next command and raised the "new
+ * commands" flag 0x4E0 bit 7, and the 68000 finished its old loop by clearing
+ * that flag: the command was lost (Vampire Savior: area map command 08 lost,
+ * SCU DMA to a garbage address, crash). Mednafen runs the 68000 in
+ * 128-cycle steps. The SCSP line work stays at the end of the line. */
+static void MgxSoundCatchUp(void)
+{
+   MgxSoundSync();
+#ifdef MERCURYGX2_SOUND_POSTED_WRITES
+   if (mgx_snd_wr_head != mgx_snd_wr_line && !mgx_snd_in_job) { /* this line's writes, here */
+      ++mgx_snd_posted_flushes;
+      mgx_snd_in_job = 1;
+      MgxSoundWritesRun(mgx_snd_wr_line, mgx_snd_wr_head);
+      mgx_snd_in_job = 0;
+      mgx_snd_wr_line = mgx_snd_wr_floor = mgx_snd_wr_head;
+      if (mgx_snd_scu_req) {
+         mgx_snd_scu_req = 0;
+         ScuSendSoundRequest();
+      }
+   }
+#endif
+   if (mgx_snd_cycles > 0 && !mgx_snd_in_job) {
+      const s32 c = mgx_snd_cycles;
+#ifdef MERCURYGX2_SCSP_KEYLOG
+      { /* test-only: share of the 68000 cycles run by catch-up (owner side) */
+         extern unsigned long long mercury_saturn_frames(void);
+         static unsigned long long n, cyc; static unsigned long long last;
+         n++; cyc += (unsigned)c;
+         if (mercury_saturn_frames() >= last + 300) { last = mercury_saturn_frames(); fprintf(stderr, "CATCHUP f=%llu n=%llu cycles=%llu\n", last, n, cyc); }
+      }
+#endif
+      mgx_snd_cycles = 0;
+      mgx_snd_in_job = 1;
+      M68KExecBody(c);
+      mgx_snd_in_job = 0;
+      if (mgx_snd_scu_req) {
+         mgx_snd_scu_req = 0;
+         ScuSendSoundRequest();
+      }
+   }
+}
+#ifdef MERCURYGX2_SOUND_POSTED_WRITES
+/* Returns 1 when the write was posted (applied later, in order); 0: the
+ * caller syncs and writes now (new SCSP core). Called by the owner only (the
+ * 68000 and the jobs write sound RAM directly), so mgx_snd_in_job, which a
+ * worker sets while it runs a job, is not looked at here. */
+static int MgxSoundPostWrite(u32 addr, u32 val, u32 size)
+{
+   MgxSndWrite *w;
+#ifdef MERCURYGX2_SOUND_SYNC_LOG
+   { extern unsigned mgx_ssl_fb_job, mgx_ssl_fb_new; if (use_new_scsp) ++mgx_ssl_fb_new; }
+#endif
+   if (use_new_scsp || !mgx_snd_pipe_ok) return 0;
+   if (mgx_snd_wr_head - mgx_snd_wr_floor >= MGX_SND_WR) MgxSoundCatchUp(); /* ring full: jobs done, this line's writes run here */
+   w = &mgx_snd_wr[mgx_snd_wr_head++ & (MGX_SND_WR - 1)];
+   if (mgx_snd_cycles > 0) { w->cycles = mgx_snd_cycles; mgx_snd_cycles = 0; } else w->cycles = 0;
+   w->addr = addr; w->val = val; w->size = size;
+   ++mgx_snd_posted_writes;
+   return 1;
+}
+#endif
+#ifdef MERCURYGX2_SOUND_POSTED_WRITES
+/* SH-2 on-chip DMA and cache line fills read and write sound RAM directly,
+ * without the 68000 catch-up or SCU delivery of an SH-2 access (as before
+ * 110). They must still see the sound RAM the owner would see: every
+ * queued job done and this line's posted writes applied, in order (the
+ * writes' recorded 68000 cycles run with them, as at a synced write). The
+ * SCU request of a job, if any, is still delivered at the next sync. */
+void MgxSoundDmaSync(void)
+{
+#ifdef MERCURYGX2_SOUND_DEPTH64
+   if (mgx_snd_busy) { MGX_SND_WAIT_BEGIN(); mgx_sound_worker_wait(); MGX_SND_WAIT_END(mgx_snd_wait_kind_us, mgx_snd_wait_kind_n, 3); }
+#else
+   if (mgx_snd_busy) mgx_sound_worker_wait();
+#endif
+   if (mgx_snd_wr_head != mgx_snd_wr_line) {
+      ++mgx_snd_posted_flushes;
+      mgx_snd_in_job = 1;
+      MgxSoundWritesRun(mgx_snd_wr_line, mgx_snd_wr_head);
+      mgx_snd_in_job = 0;
+      mgx_snd_wr_line = mgx_snd_wr_head;
+   }
+}
+#endif
+#ifdef MERCURYGX2_SOUND_SYNC_LOG
+/* Test-only (round 110): owner sync points per emulated line. A sync is a
+ * "first" when it is the first one after the line's job was posted (on the
+ * console the owner may wait for that job there). Totals per source line of
+ * this file every 300 frames, on stderr. */
+extern unsigned long long mercury_saturn_frames(void);
+unsigned mgx_ssl_fb_job, mgx_ssl_fb_new, mgx_ssl_scu_reqs;
+static unsigned MgxSoundMcieb(void);
+static unsigned mgx_ssl_lines, mgx_ssl_first, mgx_ssl_calls, mgx_ssl_hit, mgx_ssl_site[8192], mgx_ssl_site_all[8192];
+static void MgxSoundSyncLog(unsigned line)
+{
+   static unsigned long long last;
+   ++mgx_ssl_calls; ++mgx_ssl_site_all[line & 8191];
+   if (!mgx_ssl_hit) { mgx_ssl_hit = 1; ++mgx_ssl_first; ++mgx_ssl_site[line & 8191]; }
+   if (mercury_saturn_frames() >= last + 300) {
+      unsigned i;
+      last = mercury_saturn_frames();
+      fprintf(stderr, "SSYNC f=%llu lines=%u first=%u calls=%u fb_job=%u fb_new=%u scu_reqs=%u mcieb=%x", last, mgx_ssl_lines, mgx_ssl_first, mgx_ssl_calls, mgx_ssl_fb_job, mgx_ssl_fb_new, mgx_ssl_scu_reqs, MgxSoundMcieb());
+      for (i = 0; i < 8192; i++) if (mgx_ssl_site_all[i]) fprintf(stderr, " L%u=%u/%u", i, mgx_ssl_site[i], mgx_ssl_site_all[i]);
+      fprintf(stderr, "\n");
+      mgx_ssl_lines = mgx_ssl_first = mgx_ssl_calls = 0;
+      memset(mgx_ssl_site, 0, sizeof(mgx_ssl_site)); memset(mgx_ssl_site_all, 0, sizeof(mgx_ssl_site_all));
+   }
+}
+static void MgxSoundSyncLine(void) { ++mgx_ssl_lines; mgx_ssl_hit = 0; }
+#define MGX_SOUND_SYNC() (MgxSoundSyncLog(__LINE__), MgxSoundCatchUp())
+#else
+#define MGX_SOUND_SYNC() MgxSoundCatchUp()
+#endif
+#else
 #define MGX_SOUND_SYNC() MgxSoundSync()
+#endif
 #else
 #define MGX_SOUND_SYNC() ((void)0)
 #endif
@@ -2312,15 +2593,29 @@ scsp_slot_set_b (u32 s, u32 a, u8 d)
       else
         slot->fsft = ((d >> 3) & 7) ^ 7;
 
+#ifdef MERCURYGX2_SCSP_FNS_BIT10
+      /* MercuryGX2 102: register bit 10 (above FNS) is XORed with the
+       * implied 1 of 1.FNS, as in Mednafen ((0x400 ^ FreqNum), 11 bits).
+       * Mortal Kombat Trilogy plays its announcer with FNS 0x600: 0x200
+       * on the Saturn, 0x600 (three times too high) without this. */
+      slot->finct = (slot->finct & 0x7F80) + ((d & 7) << (8 + 7));
+      slot->finc = (0x20000 ^ slot->finct) >> slot->fsft;
+#else
       slot->finct = (slot->finct & 0x7F80) + ((d & 3) << (8 + 7));
       slot->finc = (0x20000 + slot->finct) >> slot->fsft;
+#endif
 
       scsp_slot_refresh_einc (slot, 0xF);
       return;
 
     case 0x11: // FNS(low byte)
+#ifdef MERCURYGX2_SCSP_FNS_BIT10
+      slot->finct = (slot->finct & 0x38000) + (d << 7);
+      slot->finc = (0x20000 ^ slot->finct) >> slot->fsft;
+#else
       slot->finct = (slot->finct & 0x18000) + (d << 7);
       slot->finc = (0x20000 + slot->finct) >> slot->fsft;
+#endif
       return;
 
     case 0x12: // LFORE/LFOF/PLFOWS
@@ -2565,7 +2860,12 @@ scsp_slot_set_w (u32 s, s32 a, u16 d)
       else
         slot->fsft = (((d >> 11) & 7) ^ 7);
 
+#ifdef MERCURYGX2_SCSP_FNS_BIT10
+      slot->finct = (u32)(d & 0x7FF) << 7; /* byte writes that follow merge into it */
+      slot->finc = (0x20000 ^ slot->finct) >> slot->fsft;
+#else
       slot->finc = ((0x400 + (d & 0x3FF)) << 7) >> slot->fsft;
+#endif
 
       scsp_slot_refresh_einc (slot, 0xF);
       return;
@@ -3175,6 +3475,28 @@ scsp_get_w (u32 a)
 
 ////////////////////////////////////////////////////////////////
 
+#ifdef MERCURYGX2_SCSP_LERP
+/* 101: the SCSP plays a sample as the linear interpolation of the sample at
+ * the phase and the next one, by the top 6 bits of the phase fraction
+ * (Mednafen SS_SCSP_RunSample: (s0 * (0x40 - sia) + s1 * sia) >> 6). The
+ * nearest sample alone leaves images of the sample rate above the played
+ * pitch (harsh, "chipmunk" voices). An 8-bit sample is interpolated at 16-bit
+ * scale (byte << 8, as Mednafen) and then mixed by the 16-bit levels. The
+ * next sample's address wraps in sound RAM as on the chip. */
+#ifdef WORDS_BIGENDIAN
+#define MGX_RAM8(a) ((s32)(s8)scsp.scsp_ram[(a) & SCSP_RAM_MASK])
+#define MGX_RAM16(a) ((s32)*(s16 *)&scsp.scsp_ram[(a) & (SCSP_RAM_MASK & ~1)])
+#else
+#define MGX_RAM8(a) ((s32)(s8)scsp.scsp_ram[((a) & SCSP_RAM_MASK) ^ 1])
+#define MGX_RAM16(a) ((s32)*(s16 *)&scsp.scsp_ram[(a) & (SCSP_RAM_MASK & ~1)])
+#endif
+#define SCSP_GET_OUT_8B \
+  { const u32 i_ = slot->fcnt >> SCSP_FREQ_LB; const s32 f_ = (s32)((slot->fcnt >> (SCSP_FREQ_LB - 6)) & 0x3F); \
+    out = ((MGX_RAM8(slot->sa + i_) * (0x40 - f_) + MGX_RAM8(slot->sa + i_ + 1) * f_) << 8) >> 6; }
+#define SCSP_GET_OUT_16B \
+  { const u32 i_ = slot->fcnt >> SCSP_FREQ_LB; const s32 f_ = (s32)((slot->fcnt >> (SCSP_FREQ_LB - 6)) & 0x3F); \
+    out = (MGX_RAM16((slot->sa & ~1) + 2 * i_) * (0x40 - f_) + MGX_RAM16((slot->sa & ~1) + 2 * (i_ + 1)) * f_) >> 6; }
+#else
 #ifdef WORDS_BIGENDIAN
 #define SCSP_GET_OUT_8B \
   out = (s32) slot->buf8[(slot->fcnt >> SCSP_FREQ_LB)];
@@ -3185,6 +3507,7 @@ scsp_get_w (u32 a)
 
 #define SCSP_GET_OUT_16B \
   out = (s32) slot->buf16[slot->fcnt >> SCSP_FREQ_LB];
+#endif
 
 #ifdef MERCURYGX2_SCSP_EGHOLD
 /* EGHOLD: the level is held at maximum for the whole attack phase, whose
@@ -3269,12 +3592,35 @@ static s32 mgx_mixs[16][2048];
 
 #endif
 
+#ifdef MERCURYGX2_SCSP_LERP
+/* the interpolated 8-bit sample is already at 16-bit scale */
+#undef SCSP_OUT_8B_L
+#undef SCSP_OUT_8B_R
+#undef SCSP_OUT_8B_LR
+#define SCSP_OUT_8B_L SCSP_OUT_16B_L
+#define SCSP_OUT_8B_R SCSP_OUT_16B_R
+#define SCSP_OUT_8B_LR SCSP_OUT_16B_LR
+#endif
+
+#ifdef MERCURYGX2_SCSP_LOOP_EXACT
+/* 101: Mednafen loop: at a sample address >= LEA the address moves back by
+ * LEA - LSA, keeping the phase fraction; the loop body is LSA..LEA-1. Yabause
+ * played LEA too and restarted at LSA without the fraction: every short loop
+ * (synthesised waveforms) played flat. */
+#define MGX_LOOP_PAST(slot) ((slot)->fcnt >= (slot)->lea)
+#define MGX_LOOP_BACK(slot) { if ((slot)->lsa < (slot)->lea) (slot)->fcnt -= (slot)->lea - (slot)->lsa; else (slot)->fcnt = (slot)->lsa; }
+#else
+#define MGX_LOOP_PAST(slot) ((slot)->fcnt > (slot)->lea)
+#define MGX_LOOP_BACK(slot) { (slot)->fcnt = (slot)->lsa; }
+#endif
+
 #define SCSP_UPDATE_PHASE \
-  if ((slot->fcnt += slot->finc) > slot->lea) \
+  slot->fcnt += slot->finc;                   \
+  if (MGX_LOOP_PAST(slot))                    \
   {                                           \
     if (slot->lpctl)                          \
       {                                       \
-        slot->fcnt = slot->lsa;               \
+        MGX_LOOP_BACK(slot)                   \
       }                                       \
     else                                      \
       {                                       \
@@ -3287,11 +3633,12 @@ static s32 mgx_mixs[16][2048];
   slot->fcnt +=                                                      \
     ((slot->lfofmw[(slot->lfocnt >> SCSP_LFO_LB) & SCSP_LFO_MASK] << \
       (slot->lfofms-7)) >> (slot->fsft+1));                          \
-  if ((slot->fcnt += slot->finc) > slot->lea)                        \
+  slot->fcnt += slot->finc;                                          \
+  if (MGX_LOOP_PAST(slot))                                           \
     {                                                                \
       if (slot->lpctl)                                               \
         {                                                            \
-          slot->fcnt = slot->lsa;                                    \
+          MGX_LOOP_BACK(slot)                                        \
         }                                                            \
       else                                                           \
         {                                                            \
@@ -3950,6 +4297,9 @@ static void mgx_sdl_pan(s32 *out, unsigned level, unsigned pan)
 /* After the slots: per sample, the DSP program over MIXS/EXTS, then its 16
  * outputs (EFREG) and the two EXTS through EFSDL/EFPAN of slots 0..17, and
  * the master volume over the whole mix (Mednafen SS_SCSP sample loop). */
+#ifdef MERCURYGX2_SCSP_DSP_FAST
+void mgx_dsp_fast_sample(const s32 *mix0, unsigned stride, u32 rbl, u32 rbp, u32 extl, u32 extr, s32 *ef);
+#endif
 static void mgx_scsp_effects(s32 *bufL, s32 *bufR, u32 len)
 {
    s32 vol[18][2];
@@ -3957,10 +4307,15 @@ static void mgx_scsp_effects(s32 *bufL, s32 *bufR, u32 len)
    for (i = 0; i < 18; ++i) { mgx_sdl_pan(vol[i], scsp.slot[i].mgx_efsdl, scsp.slot[i].mgx_efpan); any |= (unsigned)(vol[i][0] | vol[i][1]); }
    for (n = 0; n < len; ++n)
    {
+#ifdef MERCURYGX2_SCSP_DSP_FAST
+      s32 ef[18];
+      mgx_dsp_fast_sample(&mgx_mixs[0][n], 2048, scsp.rbl, scsp.rbp >> 13, (u32)(s32)mgx_extl[n], (u32)(s32)mgx_extr[n], ef);
+#else
       for (i = 0; i < 16; ++i) if (mgx_mixs[i][n]) dsp_inf.set_mixs(i, (u32)mgx_mixs[i][n]);
       dsp_inf.set_rbl_rbp(scsp.rbl, scsp.rbp >> 13);
       dsp_inf.set_exts((u32)(s32)mgx_extl[n], (u32)(s32)mgx_extr[n]);
       dsp_inf.exec();
+#endif
 #ifdef MERCURYGX2_SCSP_KEYLOG
       {  extern s64 mgx_dsp_ext_sum, mgx_dsp_ef_sum; unsigned k;
          mgx_dsp_ext_sum += (mgx_extl[n] < 0 ? -mgx_extl[n] : mgx_extl[n]);
@@ -3969,7 +4324,11 @@ static void mgx_scsp_effects(s32 *bufL, s32 *bufR, u32 len)
       if (any)
          for (i = 0; i < 18; ++i)
          {
+#ifdef MERCURYGX2_SCSP_DSP_FAST
+            const s32 e = ef[i];
+#else
             const s32 e = (s16)dsp_inf.get_effect_out((int)i);
+#endif
             if (e) { bufL[n] += (e * vol[i][0]) >> 14; bufR[n] += (e * vol[i][1]) >> 14; }
          }
    }
@@ -3998,6 +4357,18 @@ static void mgx_scsp_effects(s32 *bufL, s32 *bufR, u32 len)
          s32 r = bufR[n] > 32767 ? 32767 : bufR[n] < -32768 ? -32768 : bufR[n];
          bufL[n] = l * 4; bufR[n] = r * 4;
       }
+#ifdef MERCURYGX2_SCSP_OUT_LEVEL
+   /* 101: Mednafen's output stage (ss/sound RunSCSP) scales the clamped
+    * 16-bit SCSP output by 27/32 (-1.47 dB, the analog output level); the
+    * mix here was 1.47 dB louder and reached full scale sooner. */
+   for (n = 0; n < len; ++n)
+   {
+      s32 l = bufL[n] > 32767 ? 32767 : bufL[n] < -32768 ? -32768 : bufL[n];
+      s32 r = bufR[n] > 32767 ? 32767 : bufR[n] < -32768 ? -32768 : bufR[n];
+      if (scsp.mgx_dac18) { l = bufL[n] > 131071 ? 131071 : bufL[n] < -131072 ? -131072 : bufL[n]; r = bufR[n] > 131071 ? 131071 : bufR[n] < -131072 ? -131072 : bufR[n]; }
+      bufL[n] = (l * 27 + 16) >> 5; bufR[n] = (r * 27 + 16) >> 5;
+   }
+#endif
 }
 #endif
 void
@@ -4026,9 +4397,10 @@ scsp_update (s32 *bufL, s32 *bufR, u32 len)
 
          for (; scsp_buf_pos < scsp_buf_len; scsp_buf_pos++)
          {
-            if ((slot->fcnt += slot->finc) > slot->lea)
+            slot->fcnt += slot->finc;
+            if (MGX_LOOP_PAST(slot))
             {
-               if (slot->lpctl) slot->fcnt = slot->lsa;
+               if (slot->lpctl) MGX_LOOP_BACK(slot)
                else
                {
                   slot->ecnt = SCSP_ENV_DE;
@@ -4910,10 +5282,26 @@ static u32 scspsoundbufs;       // Number of "scspsoundlen"-sample buffers
 static u32 scspsoundbufsize;    // scspsoundlen * scspsoundbufs
 static u32 scspsoundgenpos;     // Offset of next byte to generate
 static u32 scspsoundoutleft;    // Samples not yet sent to host driver
+#ifdef MERCURYGX2_SCSP_DSP
+/* 78: the frame being generated line by line (ScspExecBody): its two halves
+ * in scspchannel and the samples done. 0.5.1 (round 106): these were statics
+ * of ScspExecBody and outlived the buffers. A game always stops in the middle
+ * of a frame, so the next boot in the same process went on writing the
+ * previous session's freed buffer: up to one frame of samples, zeros while
+ * the BIOS has the master volume at 0 (physical 98, fifth game: Cs2Area had
+ * been allocated there, its CD interface pointer was zeroed and the first
+ * Cs2Exec crashed). Cleared whenever the buffers are (re)allocated. */
+static s32 *mgx_frame_l, *mgx_frame_r;
+static u32 mgx_frame_gen;
+#endif
 
 static int
 scsp_alloc_bufs (void)
 {
+#ifdef MERCURYGX2_SCSP_DSP
+  mgx_frame_l = mgx_frame_r = NULL;
+  mgx_frame_gen = 0;
+#endif
   if (scspchannel[0].data32)
     free(scspchannel[0].data32);
   scspchannel[0].data32 = NULL;
@@ -4991,9 +5379,15 @@ c68k_interrupt_handler (u32 level)
 
 //////////////////////////////////////////////////////////////////////////////
 
+#if defined(MERCURYGX2_SOUND_SYNC_LOG) || defined(MERCURYGX2_SOUND_POSTED_WRITES)
+static unsigned MgxSoundMcieb(void) { return scsp.mcieb; }
+#endif
 static void
 scu_interrupt_handler (void)
 {
+#ifdef MERCURYGX2_SOUND_SYNC_LOG
+  ++mgx_ssl_scu_reqs;
+#endif
 #ifdef MERCURYGX2_SOUND_CORE
   if (mgx_snd_in_job) { mgx_snd_scu_req = 1; return; } /* raised by the owner at its next wait */
 #endif
@@ -5187,6 +5581,9 @@ Sh2ScspWriteByte(SH2_struct *sh, u32 addr, u8 val)
 {
    MGX_SOUND_SYNC();
    ScspWriteByte(addr, val);
+#ifdef MERCURYGX2_SOUND_POSTED_WRITES
+   mgx_snd_pipe_ok = MgxSoundMcieb() == 0; /* MCIEB may have changed */
+#endif
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -5205,6 +5602,9 @@ Sh2ScspWriteWord(SH2_struct *sh, u32 addr, u16 val)
 {
    MGX_SOUND_SYNC();
    ScspWriteWord(addr, val);
+#ifdef MERCURYGX2_SOUND_POSTED_WRITES
+   mgx_snd_pipe_ok = MgxSoundMcieb() == 0; /* MCIEB may have changed */
+#endif
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -5223,6 +5623,9 @@ Sh2ScspWriteLong(SH2_struct *sh, u32 addr, u32 val)
 {
    MGX_SOUND_SYNC();
    ScspWriteLong(addr, val);
+#ifdef MERCURYGX2_SOUND_POSTED_WRITES
+   mgx_snd_pipe_ok = MgxSoundMcieb() == 0; /* MCIEB may have changed */
+#endif
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -5251,6 +5654,13 @@ static int MgxSndRamLogOn(void)
 void FASTCALL
 Sh2SoundRamWriteByte(SH2_struct *sh, u32 addr, u8 val)
 {
+#ifdef MERCURYGX2_SOUND_POSTED_WRITES
+   if (MgxSoundPostWrite(addr, val, 1)) {
+      MGX_SNDRAM_LOG('b', addr, val);
+      MGX_TRACE_CMD(addr, val, 'b');
+      return;
+   }
+#endif
    MGX_SOUND_SYNC();
    MGX_SNDRAM_LOG('b', addr, val);
    MGX_TRACE_CMD(addr, val, 'b');
@@ -5271,6 +5681,13 @@ Sh2SoundRamReadWord(SH2_struct *sh, u32 addr)
 void FASTCALL
 Sh2SoundRamWriteWord(SH2_struct *sh, u32 addr, u16 val)
 {
+#ifdef MERCURYGX2_SOUND_POSTED_WRITES
+   if (MgxSoundPostWrite(addr, val, 2)) {
+      MGX_SNDRAM_LOG('w', addr, val);
+      MGX_TRACE_CMD(addr, val, 'w');
+      return;
+   }
+#endif
    MGX_SOUND_SYNC();
    MGX_SNDRAM_LOG('w', addr, val);
    MGX_TRACE_CMD(addr, val, 'w');
@@ -5291,6 +5708,13 @@ Sh2SoundRamReadLong(SH2_struct *sh, u32 addr)
 void FASTCALL
 Sh2SoundRamWriteLong(SH2_struct *sh, u32 addr, u32 val)
 {
+#ifdef MERCURYGX2_SOUND_POSTED_WRITES
+   if (MgxSoundPostWrite(addr, val, 4)) {
+      MGX_SNDRAM_LOG('l', addr, val);
+      MGX_TRACE_CMD(addr, val, 'l');
+      return;
+   }
+#endif
    MGX_SOUND_SYNC();
    MGX_SNDRAM_LOG('l', addr, val);
    MGX_TRACE_CMD(addr, val, 'l');
@@ -5368,6 +5792,10 @@ ScspInit (int coreid)
     const int r = ScspChangeSoundCore (coreid);
     mgx_snd_async = mgx_snd_busy = mgx_snd_in_job = mgx_snd_scu_req = 0;
     mgx_snd_cycles = mgx_snd_job_cycles = 0;
+#ifdef MERCURYGX2_SOUND_POSTED_WRITES
+    mgx_snd_wr_head = mgx_snd_wr_line = mgx_snd_wr_floor = mgx_snd_posted_n = 0;
+    mgx_snd_pipe_ok = 0;
+#endif
     if (r == 0 && mercury_sound_core)
       mgx_snd_async = mgx_sound_worker_start (MgxSoundJob);
     return r;
@@ -5441,6 +5869,10 @@ ScspDeInit (void)
   mgx_sound_worker_stop();
   mgx_snd_async = mgx_snd_busy = mgx_snd_in_job = mgx_snd_scu_req = 0;
   mgx_snd_cycles = mgx_snd_job_cycles = 0;
+#ifdef MERCURYGX2_SOUND_POSTED_WRITES
+  mgx_snd_wr_head = mgx_snd_wr_line = mgx_snd_wr_floor = mgx_snd_posted_n = 0;
+  mgx_snd_pipe_ok = 0;
+#endif
 #endif
   if (scspchannel[0].data32)
     free(scspchannel[0].data32);
@@ -5449,6 +5881,10 @@ ScspDeInit (void)
   if (scspchannel[1].data32)
     free(scspchannel[1].data32);
   scspchannel[1].data32 = NULL;
+#ifdef MERCURYGX2_SCSP_DSP
+  mgx_frame_l = mgx_frame_r = NULL; /* round 106: nothing points into the freed buffers */
+  mgx_frame_gen = 0;
+#endif
 
   if (SNDCore)
     SNDCore->DeInit();
@@ -5549,6 +5985,31 @@ static void M68KExecBody (s32 cycles)
           newcycles += (*m68kexecptr)(cyclestoexec);
         }
       savedcycles = newcycles;
+#ifdef MERCURYGX2_M68K_PC_LOG
+      {  /* test only: 68000 PC where each line's slice ended (a time sample) */
+         extern unsigned long long mercury_saturn_frames(void);
+         static u32 hist[0x40000], n; static unsigned long long last;
+         ++hist[(M68K->GetPC() >> 1) & 0x3FFFF]; ++n;
+         if (mercury_saturn_frames() >= last + 600) {
+            int k, i;
+            last = mercury_saturn_frames();
+            fprintf(stderr, "M68KPC f=%llu n=%u", last, n);
+            for (k = 0; k < 24; ++k) {
+               u32 best = 0, bi = 0;
+               for (i = 0; i < 0x40000; ++i) if (hist[i] > best) {best = hist[i]; bi = i;}
+               if (!best) break;
+               fprintf(stderr, " %05x:%u", bi << 1, best);
+               hist[bi] = 0;
+            }
+            fprintf(stderr, "\n");
+            memset(hist, 0, sizeof(hist)); n = 0;
+            {  const char *d = getenv("MGX_M68K_DUMP"); /* sound RAM image per log */
+               if (d) {char fn[512]; FILE *f; snprintf(fn, sizeof fn, "%s-%llu.bin", d, last);
+                  if ((f = fopen(fn, "wb"))) {fwrite(SoundRam, 1, 0x80000, f); fclose(f);}}
+            }
+         }
+      }
+#endif
     }
 }
 #endif
@@ -5792,8 +6253,9 @@ ScspExecBody (void)
      frame-long block) and register writes take effect at their line. */
   if (!use_new_scsp)
   {
-     static u32 gen;              /* samples of this frame generated */
-     static s32 *fbL = NULL, *fbR = NULL;
+#define gen mgx_frame_gen         /* samples of this frame generated */
+#define fbL mgx_frame_l
+#define fbR mgx_frame_r
      u32 target;
      if (!fbL)
      {
@@ -5822,6 +6284,9 @@ ScspExecBody (void)
         scspsoundoutleft += scspsoundlen;
         fbL = fbR = NULL;
      }
+#undef gen
+#undef fbL
+#undef fbR
   }
   else
 #endif

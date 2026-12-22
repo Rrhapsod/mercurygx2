@@ -17,6 +17,7 @@
 #include <coreinit/time.h>
 #endif
 #endif
+extern "C" void mgx_guard_thread(void *thread) __attribute__((weak)); /* storage.cpp (LOG_WORKER) */
 namespace {
 constexpr unsigned stack_size=64*1024;
 struct Worker {
@@ -76,6 +77,7 @@ struct Async {
     void *context;
     MgxAsyncStats stats;
     uint64_t job_start,waited_us,last_us; // last job's working time (barrier waits excluded)
+    uint64_t submit_us,span_us; // 108: submission time / last job's submission-to-end time (VDP1_LANE_SPAN)
     volatile uint32_t *load;  // CORE_LOAD work counter of its core (or null)
     int rows_on;unsigned rows_begin,rows_end; // explicit row range (work chunks)
 };
@@ -100,6 +102,7 @@ void job_run(Async &a) {
     a.job(a.context);
     const uint64_t total=now_us()-a.job_start;
     a.last_us=total>a.waited_us?total-a.waited_us:0;a.stats.busy_us+=a.last_us;
+    a.span_us=a.submit_us?now_us()-a.submit_us:a.last_us;
     if(a.load && lazy_running<0)*a.load+=uint32_t(a.last_us);
 }
 int async_entry(int index,const char **) {
@@ -153,6 +156,9 @@ extern "C" int mgx_video_workers_init() {
         worker.created=OSCreateThread(&worker.thread,entry,int(i),nullptr,worker.stack+stack_size,
             stack_size,OSGetThreadPriority(owner),static_cast<OSThreadAttributes>(1u<<target));
         if(!worker.created) {mgx_video_workers_shutdown();return 0;}
+        static const char *const row_names[2]={"MercuryGX2 rows 1","MercuryGX2 rows 2"}; /* 0.5.1: named for the guard report */
+        OSSetThreadName(&worker.thread,row_names[i]);
+        if(mgx_guard_thread)mgx_guard_thread(&worker.thread);
         OSResumeThread(&worker.thread);OSWaitSemaphore(&worker.done);
         if(!worker.load && mgx_core_load_counter)worker.load=mgx_core_load_counter(target); // kept across boots
         if(worker.core!=target) {mgx_video_workers_shutdown();return 0;}
@@ -202,6 +208,9 @@ extern "C" int mgx_video_workers_init() {
         a.created=OSCreateThread(&a.thread,async_entry,int(i),nullptr,a.stack+stack_size,
             stack_size,priority,static_cast<OSThreadAttributes>(1u<<target));
         if(!a.created) {mgx_video_workers_shutdown();return 0;}
+        static const char *const async_names[4]={"MercuryGX2 vdp1 a","MercuryGX2 vdp1 b","MercuryGX2 vdp2 a","MercuryGX2 vdp2 b"};
+        OSSetThreadName(&a.thread,async_names[i]);
+        if(mgx_guard_thread)mgx_guard_thread(&a.thread);
         OSResumeThread(&a.thread);OSWaitSemaphore(&a.done);
         if(!a.load && mgx_core_load_counter)a.load=mgx_core_load_counter(target); // kept across boots
         a.stats.core=target;
@@ -272,6 +281,14 @@ extern "C" void mgx_video_workers_shutdown() {
     ready=false;active=false;pinned=false;owner=nullptr;callback=nullptr;job_context=nullptr;
     stats.workers=0;
 }
+/* 0.5.1 (round 103): the VDP1/VDP2 jobs in flight end; the threads stay
+   (blocked on their semaphores) and the owner keeps its core until the
+   shutdown at the end of the core stop. */
+extern "C" void mgx_video_workers_quiesce() {
+#ifdef MERCURYGX2_VDP1_ASYNC
+    if(ready)for(unsigned i=0;i<async_slots;++i)mgx_async_join_slot(i);
+#endif
+}
 extern "C" void mgx_video_workers_stats(MgxVideoWorkersStats *out) {if(out)*out=stats;}
 #ifdef MERCURYGX2_VDP1_ASYNC
 extern "C" int mgx_async_available_slot(unsigned slot) {return ready && slot<async_slots && async_slot[slot].created;}
@@ -279,7 +296,7 @@ extern "C" void mgx_async_submit_slot(unsigned slot,MgxAsyncJob job,void *contex
     // Owner only, after joining this slot: at most one job per slot is outstanding.
     if(!mgx_async_available_slot(slot) || async_slot[slot].pending) {job(context);return;}
     auto &a=async_slot[slot];
-    a.job=job;a.context=context;a.pending=true;++a.stats.jobs;
+    a.job=job;a.context=context;a.pending=true;++a.stats.jobs;a.submit_us=now_us();
     if(async_lazy) {++a.stats.lazy;return;}
     a.finished=0;OSSignalSemaphore(&a.work);
 }
@@ -316,6 +333,9 @@ extern "C" void mgx_async_set_rows(int on,unsigned begin,unsigned end) {
 }
 extern "C" void mgx_async_set_split(unsigned split) {async_split=split<16?16:split>240?240:split;}
 extern "C" unsigned mgx_async_last_us(unsigned slot) {return slot<async_slots?unsigned(async_slot[slot].last_us):0;}
+/* 108: from the owner's submission to the end of the slot's last job: what
+   the owner's join waits for, including a late start on a busy core. */
+extern "C" unsigned mgx_async_last_span_us(unsigned slot) {return slot<async_slots?unsigned(async_slot[slot].span_us):0;}
 extern "C" int mgx_async_lazy() {return async_lazy;}
 #if defined(MERCURYGX2_VG_ASYNC) && defined(MERCURYGX2_VG_CORE0)
 /* 76: where the next VDP2 describe job runs. Core 0 also runs the sound

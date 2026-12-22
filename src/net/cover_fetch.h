@@ -31,9 +31,12 @@ public:
     // 0.3.0: thumbnail name for a game name not found as is (empty: none)
     static std::string best_match(const std::string &name, const std::vector<std::string> &files);
     static bool has_cover(const std::string &covers_dir, const std::string &name);
+    // 101: target path (from the repository root) of a thumbnail that is a git link
+    static std::string link_target(const std::vector<uint8_t> &body);
 
 private:
     bool load_index(Https &https);
+    int get_cover(Https &https, const std::string &url, std::vector<uint8_t> &png);
     std::vector<std::string> names_, index_;
     bool index_loaded_=false;
     std::string dir_, error_;

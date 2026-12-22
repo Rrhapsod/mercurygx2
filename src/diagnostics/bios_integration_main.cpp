@@ -33,9 +33,24 @@ extern "C" uint64_t mgx_vdp2_reject[13]; /* vdp_band_scroll.inc */
 extern "C" unsigned long long mgx_vdp1_budget_cuts,mgx_vdp1_budget_cut_commands; /* vdp1.c */
 extern "C" uint32_t mgx_vdp1_budget,mgx_vdp1_budget_max;
 #endif
+#ifdef MERCURYGX2_SETA_VERSIONS
+extern "C" uint32_t seta_ver_hits,seta_ver_stores,seta_reuse_hits,seta_reuse_overflow; /* compiler.c */
+#endif
 #ifdef MERCURYGX2_VDP1_LATE_READ
 extern "C" unsigned long long mgx_vdp1_late_stats[6]; /* vdp1.c */
 extern "C" uint32_t mgx_vdp1_late_cap;
+#endif
+#ifdef MERCURYGX2_SOUND_POSTED_WRITES
+extern "C" unsigned long long mgx_snd_posted_writes,mgx_snd_posted_flushes; /* scsp.c */
+#endif
+#ifdef MERCURYGX2_SOUND_PIPELINE
+extern "C" unsigned long long mgx_snd_pipe_lines,mgx_snd_late_reqs; /* scsp.c */
+#ifdef MERCURYGX2_SOUND_DEPTH64
+extern "C" unsigned long long mgx_snd_wait_kind_us[4],mgx_snd_wait_kind_n[4],mgx_snd_wait_room_us[17],mgx_snd_wait_room_n[17]; /* scsp.c */
+#endif
+#endif
+#ifdef MERCURYGX2_M68K_SCAN_FOLD
+extern "C" unsigned long long mgx_m68k_scan_folds,mgx_m68k_scan_iters; /* musashi/m68kcpu.c */
 #endif
 #ifdef MERCURYGX2_VDP1_DIRTY
 extern "C" uint64_t mercury_vdp1_copied_kib; /* vidsoft.c */
@@ -122,7 +137,9 @@ extern "C" unsigned long long mgx_seta_wait_cycles[2];
 #include "platform/wiiu/menu.h"
 #include "platform/wiiu/gx2_presenter.h"
 #include "ui/settings.h"
+#include "ui/catalog.h"
 #include <string>
+#include <vector>
 extern "C" void mgx_sound_route(int device);  /* sound_ax.c: 0 TV, 1 GamePad */
 extern "C" void mgx_sound_pause(int pause);
 #endif
@@ -186,6 +203,9 @@ struct AutoTest {
     char disc[512]{};unsigned region=1,ram=0,frameskip=0,start_every=180,frames=3600,shots[32]{},shot_count=0;
     int alt_bit=-1,async=-1,interp=0,f12=0,pipeline=-1;bool ram_auto=false;
     bool exit_running=false; /* 78: at the end, leave the app with the game still running (HOME -> Close path) */
+    bool stop=false; /* 0.5.1 (round 103): at the end, stop the core as the pause menu's Quit does */
+    unsigned stall_ms=0;bool crash=false; /* 0.5.1: test of the stop watchdog and of the exception log */
+    unsigned hang_frame=0,hang_ms=0; /* 0.5.1 (round 104): sd_hang=FRAME,MS, an SD write of the log writer that lasts MS */
     /* 71, menu builds: menu=1 drives the menu instead of booting directly:
        menu_keys=L:KEY,... presses KEY on main-loop iteration L (A B X Y UP
        DOWN LEFT RIGHT PLUS MINUS L R PAUSE=L3+R3), menu_shots=L,... captures
@@ -210,6 +230,10 @@ void autotest_load() {
         else if(!std::strcmp(line,"alt_bit"))autotest.alt_bit=std::atoi(v);
         else if(!std::strcmp(line,"frames"))autotest.frames=unsigned(std::atoi(v));
         else if(!std::strcmp(line,"exit_running"))autotest.exit_running=std::atoi(v)!=0;
+        else if(!std::strcmp(line,"stop"))autotest.stop=std::atoi(v)!=0;
+        else if(!std::strcmp(line,"stall_ms"))autotest.stall_ms=unsigned(std::atoi(v));
+        else if(!std::strcmp(line,"crash"))autotest.crash=std::atoi(v)!=0;
+        else if(!std::strcmp(line,"sd_hang")) {autotest.hang_frame=unsigned(std::atoi(v));if(const char *c=std::strchr(v,','))autotest.hang_ms=unsigned(std::atoi(c+1));}
 #ifdef MERCURYGX2_VDP2_GPU
         else if(!std::strcmp(line,"vgdebug"))mgx_vg_debug=std::atoi(v);
         else if(!std::strcmp(line,"vgforce"))mgx_vg_force=std::atoi(v);
@@ -566,6 +590,10 @@ void profile_report(bool force) {
     {uint64_t v[2]={};mgx_seta_ldc_irq_stats(v);
      WHBLogPrintf("SETA LDC IRQ master=%llu slave=%llu",n(v[0]),n(v[1]));}
 #endif
+#ifdef MERCURYGX2_SETA_VERSIONS
+    {/* 108: rewritten blocks installed from a kept version / compiled as a new one (compiler.c) */
+     WHBLogPrintf("SETA VERSIONS hits=%u stores=%u reuse_hits=%u overflow=%u",unsigned(seta_ver_hits),unsigned(seta_ver_stores),unsigned(seta_reuse_hits),unsigned(seta_reuse_overflow));}
+#endif
 #ifdef MERCURYGX2_SETA_WAITS
     {/* 80: device wait states charged (cumulative) */
      WHBLogPrintf("SETA WAITS master=%llu slave=%llu",n(mgx_seta_wait_cycles[0]),n(mgx_seta_wait_cycles[1]));}
@@ -607,9 +635,11 @@ void profile_report(bool force) {
      WHBLogPrintf("VDP1 SNAPSHOT copied_kib=%llu",n(mercury_vdp1_copied_kib));
 #ifdef MERCURYGX2_VDP1_LANES
      {   /* 77: VDP1 drawn as two lanes (rows split between core 2 and core 0) */
-         MgxAsyncStats l1{};mgx_async_stats_slot(1,&l1);
-         WHBLogPrintf("VDP1 LANES one=%llu two=%llu split_row=%d lane1_jobs=%llu lane1_busy_ms=%llu lane1_waited=%llu",
-             n(mercury_vdp1_lane_draws[0]),n(mercury_vdp1_lane_draws[1]),mercury_vdp1_split,n(l1.jobs),n(l1.busy_us/1000),n(l1.waited));
+         MgxAsyncStats l1{},l0{};mgx_async_stats_slot(1,&l1);mgx_async_stats_slot(0,&l0);
+         /* 108: lane 0 (core 2) working time and both lanes' last submission-to-end times */
+         WHBLogPrintf("VDP1 LANES one=%llu two=%llu split_row=%d lane1_jobs=%llu lane1_busy_ms=%llu lane1_waited=%llu lane0_busy_ms=%llu span_us=%u,%u",
+             n(mercury_vdp1_lane_draws[0]),n(mercury_vdp1_lane_draws[1]),mercury_vdp1_split,n(l1.jobs),n(l1.busy_us/1000),n(l1.waited),
+             n(l0.busy_us/1000),mgx_async_last_span_us(0),mgx_async_last_span_us(1));
 #ifdef MERCURYGX2_VDP1_LANES_VERIFY
          {WHBLogPrintf("VDP1 LANES VERIFY draws=%llu bad=%llu bad_bytes=%llu",n(mercury_vdp1_verify_draws),n(mercury_vdp1_verify_bad),n(mercury_vdp1_verify_bytes));}
 #endif
@@ -640,9 +670,46 @@ void profile_report(bool force) {
         for(int k=0;k<4;++k)last[k]=mgx_scu_counts[k];
         for(int k=0;k<16;++k)last_dst[k]=mgx_scu_dma_dst[k];
     }
+#ifdef MERCURYGX2_RESET_TRACE
+    {   /* 109: the master entered the BIOS reset code after the game ran */
+        static MgxResetTrace t;
+        if(mgx_reset_trace_take(&t)) {
+            WHBLogPrintf("RESET TRACE frame=%llu game_slices=%u sr=%08x pr=%08x vbr=%08x gbr=%08x sp=%08x",
+                t.frame,unsigned(t.game_slices),unsigned(t.sr),unsigned(t.pr_now),unsigned(t.vbr),unsigned(t.gbr),unsigned(t.sp));
+            for(unsigned k=0;k<64;++k)WHBLogPrintf("RESET SLICE %02u start=%08x pr=%08x r15=%08x end=%08x",k,
+                unsigned(t.start[k]),unsigned(t.pr[k]),unsigned(t.r15[k]),unsigned(t.end[k]));
+            for(unsigned k=0;k<16;++k)if(t.rom_start[k] || t.rom_end[k])WHBLogPrintf("RESET ROM %02u start=%08x pr=%08x end=%08x",k,
+                unsigned(t.rom_start[k]),unsigned(t.rom_pr[k]),unsigned(t.rom_end[k]));
+            for(unsigned k=0;k<16;k+=8)WHBLogPrintf("RESET %s %08x %08x %08x %08x %08x %08x %08x %08x",k?"R8-15":"R0-7",
+                unsigned(t.r[k]),unsigned(t.r[k+1]),unsigned(t.r[k+2]),unsigned(t.r[k+3]),unsigned(t.r[k+4]),unsigned(t.r[k+5]),unsigned(t.r[k+6]),unsigned(t.r[k+7]));
+            for(unsigned k=0;k<16;k+=8)WHBLogPrintf("RESET STACK+%02x %08x %08x %08x %08x %08x %08x %08x %08x",k*4,
+                unsigned(t.stack[k]),unsigned(t.stack[k+1]),unsigned(t.stack[k+2]),unsigned(t.stack[k+3]),unsigned(t.stack[k+4]),unsigned(t.stack[k+5]),unsigned(t.stack[k+6]),unsigned(t.stack[k+7]));
+            for(unsigned k=0;k<t.cd_count;++k)WHBLogPrintf("RESET CD %02u in=%04x %04x %04x %04x out=%04x %04x %04x %04x hirq=%04x",k,
+                t.cd[k][0],t.cd[k][1],t.cd[k][2],t.cd[k][3],t.cd[k][4],t.cd[k][5],t.cd[k][6],t.cd[k][7],t.cd[k][8]);
+        }
+    }
+#endif
 #ifdef MERCURYGX2_SOUND_CORE
     {MgxSoundWorkerStats st;mgx_sound_worker_stats(&st);
-     WHBLogPrintf("SOUND CORE thread=%u jobs=%llu owner_waits=%llu sleeps=%llu core=%u owner_ran=%llu wait_ms=%llu",unsigned(MgxSoundAsync()),n(st.jobs),n(st.waits),n(st.sleeps),st.core,n(st.stolen),n(st.wait_us/1000));}
+     WHBLogPrintf("SOUND CORE thread=%u jobs=%llu owner_waits=%llu sleeps=%llu core=%u owner_ran=%llu wait_ms=%llu lane_yields=%llu helper_ran=%llu helper_core=%u",unsigned(MgxSoundAsync()),n(st.jobs),n(st.waits),n(st.sleeps),st.core,n(st.stolen),n(st.wait_us/1000),n(st.yielded),n(st.helper_ran),st.helper_core);}
+#ifdef MERCURYGX2_SOUND_POSTED_WRITES
+    {WHBLogPrintf("SOUND POSTED writes=%llu owner_flushes=%llu",n(mgx_snd_posted_writes),n(mgx_snd_posted_flushes));}
+#endif
+#ifdef MERCURYGX2_SOUND_PIPELINE
+    {WHBLogPrintf("SOUND PIPELINE queued_lines=%llu late_scu_requests=%llu",n(mgx_snd_pipe_lines),n(mgx_snd_late_reqs));}
+#ifdef MERCURYGX2_SOUND_DEPTH64
+    {   /* 113: cumulative owner sound waits: us/count by kind, and room waits by 16-line group */
+        char wl[640];int at=std::snprintf(wl,sizeof(wl),"SOUND WAITS frame_end=%llu/%llu vg_drain=%llu/%llu access=%llu/%llu dma=%llu/%llu room_us_by_line16=",
+            n(mgx_snd_wait_kind_us[0]),n(mgx_snd_wait_kind_n[0]),n(mgx_snd_wait_kind_us[1]),n(mgx_snd_wait_kind_n[1]),
+            n(mgx_snd_wait_kind_us[2]),n(mgx_snd_wait_kind_n[2]),n(mgx_snd_wait_kind_us[3]),n(mgx_snd_wait_kind_n[3]));
+        for(int k=0;k<17 && at>0 && at<(int)sizeof(wl)-24;++k)at+=std::snprintf(wl+at,sizeof(wl)-at,"%s%llu/%llu",k?",":"",n(mgx_snd_wait_room_us[k]),n(mgx_snd_wait_room_n[k]));
+        WHBLogPrintf("%s",wl);
+    }
+#endif
+#endif
+#ifdef MERCURYGX2_M68K_SCAN_FOLD
+    {WHBLogPrintf("SOUND M68K scan_folds=%llu folded_iterations=%llu",n(mgx_m68k_scan_folds),n(mgx_m68k_scan_iters));}
+#endif
 #endif
 #ifdef MERCURYGX2_CORE_LOAD
     {   /* 69: work per core over the wall time since the previous report.
@@ -711,10 +778,16 @@ void profile_report(bool force) {
 #ifdef MERCURYGX2_POLL_LOOPS
     {uint64_t folds[2]={};mgx_seta_poll_stats(folds);
      WHBLogPrintf("POLL LOOPS enabled=%u folds=%llu,%llu",unsigned(mgx_seta_poll_loops_enabled()),n(folds[0]),n(folds[1]));}
+#ifdef MERCURYGX2_POLL_MEMO
+    {uint64_t hits[2]={};mgx_seta_poll_memo_stats(hits);WHBLogPrintf("POLL MEMO hits=%llu,%llu",n(hits[0]),n(hits[1]));}
+#endif
 #endif
 #ifdef MERCURYGX2_DELAY_LOOPS
     {uint64_t folds[2]={},iterations[2]={};mgx_seta_delay_stats(folds,iterations);
      WHBLogPrintf("DELAY LOOPS enabled=%u folds=%llu,%llu iterations=%llu,%llu",unsigned(mgx_seta_delay_loops_enabled()),n(folds[0]),n(folds[1]),n(iterations[0]),n(iterations[1]));}
+#endif
+#ifdef MERCURYGX2_MATCH_TRACE
+    match_input_progress();
 #endif
 #ifdef MERCURYGX2_LOG_BATCH
     mercury::storage_log_batch(false);
@@ -722,6 +795,7 @@ void profile_report(bool force) {
     if(force || profile_windows%8==0)
 #endif
     MGX_BOOT_CHECKPOINT("app.frame.window",static_cast<uint32_t>(w.last_frame));
+    MGX_HEAP_CHECK("window",1); /* 0.5.1 (round 103): logged only when corrupted */
     previous_report_ticks=profile_clock()-start;
 }
 #endif
@@ -763,6 +837,20 @@ void log_stop(const mercury::BiosIntegration &bios) {
         static_cast<unsigned long long>(mercury_saturn_frames()),static_cast<unsigned long long>(mercury_saturn_swaps()),
         bios.released(),unsigned(bios.state()),bios.hash(),bios.error());
 }
+#if defined(MERCURYGX2_GUI) && (defined(MERCURYGX2_SAVE_PER_GAME) || defined(MERCURYGX2_BACKUP_CART))
+/* 102: a game's save files are named after its list entry (the .cue, .chd,
+ * .iso or .m3u name without the extension: every disc of a playlist shares
+ * them), with the characters FAT does not take replaced. */
+std::string save_base(const std::string &path) {
+    const size_t slash=path.find_last_of('/'), dot=path.find_last_of('.');
+    std::string name=path.substr(slash == std::string::npos ? 0 : slash + 1);
+    if(dot != std::string::npos && (slash == std::string::npos || dot > slash)) name.resize(dot - (slash == std::string::npos ? 0 : slash + 1));
+    for(auto &c : name) if(uint8_t(c) < 32 || std::strchr("\\/:*?\"<>|", c)) c='_';
+    while(!name.empty() && (name.back() == ' ' || name.back() == '.')) name.pop_back();
+    if(name.size() > 150) name.resize(150);
+    return name.empty() ? std::string("game") : name;
+}
+#endif
 }
 int main() {
     WHBProcInit();
@@ -953,12 +1041,23 @@ int main() {
     gui_paths.bios_dir=gui_paths.app_root+"/bios";gui_paths.covers_dir=gui_paths.app_root+"/covers";
     gui_paths.settings_file=gui_paths.app_root+"/settings.cfg";
 #ifdef MERCURYGX2_USB_FAT
-    if(const char *usb=mercury::storage_usb_mount())gui_paths.usb_root=usb;
-    WHBLogPrintf("USB FAT mounted=%u status=%s",unsigned(!gui_paths.usb_root.empty()),mercury::storage_usb_status());
+    {
+        const char *usb[2];
+        const int drives=mercury::storage_usb_mount(usb);
+        if(drives>0)gui_paths.usb_root=usb[0];
+        if(drives>1)gui_paths.usb2_root=usb[1];
+        WHBLogPrintf("USB FAT mounted=%d status=%s",drives,mercury::storage_usb_status());
+    }
 #endif
     const bool gui=menu.init(gui_settings,gui_paths,"v" MERCURYGX2_VERSION);
     bool gui_paused=false,gui_touch_prev=false;
     static mercury::ui::Action gui_action;
+#ifdef MERCURYGX2_DISC_M3U
+    /* 102: discs of the running playlist game (empty: one image), the one
+       inserted, and frames left before the chosen disc goes in (lid open) */
+    static std::vector<std::string> gui_discs;
+    static int gui_disc=0,disc_swap_frames=0,disc_swap_to=0;
+#endif
     WHBLogPrintf("BOOT MENU gui=%u screen=%s region=%u frameskip=%u log=%u",unsigned(gui),gui_settings.screen?"GAMEPAD":"TV",
         gui_settings.region,gui_settings.frameskip,unsigned(gui_settings.log));
 #endif
@@ -1071,9 +1170,14 @@ int main() {
                     mgx_sound_worker_wait(); /* 0.4.1: no sound job runs while the voices stop */
 #endif
                     mgx_sound_pause(1);
+#ifdef MERCURYGX2_DISC_M3U
+                    menu.app().enter_pause(gui_action.name,int(gui_discs.size()),gui_disc);
+#else
                     menu.app().enter_pause(gui_action.name);
+#endif
                     const int saved=mercury_saturn_flush_backup();
                     WHBLogPrintf("MENU pause frame=%llu backup_saved=%d",static_cast<unsigned long long>(mercury_saturn_frames()),saved);
+                    MGX_HEAP_CHECK("pause",0); /* 0.5.1 (round 103) */
 #ifdef MERCURYGX2_PC_SAMPLE
                     mgx_pc_sampler_report([](const char *line){WHBLogPrintf("%s",line);},"pause");
 #endif
@@ -1105,6 +1209,14 @@ int main() {
                 switch(a.type) {
                 case ActionType::Boot:
                     gui_action=a;gui_boot=true;gui_paused=false;
+#ifdef MERCURYGX2_DISC_M3U
+                    gui_discs.clear();gui_disc=0;disc_swap_frames=0;
+                    if(is_playlist(a.disc)) {
+                        gui_discs=read_playlist(a.disc);
+                        WHBLogPrintf("DISC PLAYLIST %s discs=%u",a.disc.c_str(),unsigned(gui_discs.size()));
+                        for(size_t k=0;k<gui_discs.size();++k)WHBLogPrintf("DISC PLAYLIST disc=%u %s",unsigned(k+1),gui_discs[k].c_str());
+                    }
+#endif
                     mercury::video_set_fps_overlay(gui_settings.show_fps);
                     menu.cancel_downloads(); /* 72: no cover downloads during a game */
                     WHBLogPrintf("MENU boot game=%s region=%u",a.disc.c_str(),a.region);
@@ -1142,6 +1254,20 @@ int main() {
                     gui_paused=false;mgx_sound_pause(0);
                     WHBLogPrintf("MENU resume");
                     break;
+#ifdef MERCURYGX2_DISC_M3U
+                case ActionType::ChangeDisc:
+                    /* 102: open the lid now, resume, insert the disc 1.5 s
+                       later (the game sees the tray open, then a new disc) */
+                    if(a.disc_index>=0 && size_t(a.disc_index)<gui_discs.size() && !disc_swap_frames) {
+                        mercury_saturn_tray_open();
+                        disc_swap_to=a.disc_index;disc_swap_frames=90;
+                        WHBLogPrintf("DISC CHANGE open frame=%llu to=%d %s",static_cast<unsigned long long>(mercury_saturn_frames()),
+                            disc_swap_to+1,gui_discs[size_t(disc_swap_to)].c_str());
+                    }
+                    gui_paused=false;mgx_sound_pause(0);
+                    WHBLogPrintf("MENU resume");
+                    break;
+#endif
                 case ActionType::QuitGame:
                     WHBLogPrintf("MENU quit backup_saved=%d",mercury_saturn_flush_backup());
                     profile_report(true);bios.reset();error_logged=false;gui_paused=false;mgx_sound_pause(0);
@@ -1478,7 +1604,34 @@ int main() {
             if(gui_boot) {
                 ram_mib=mercury::BootSelection::RamAuto;boot_region=gui_action.region;
                 boot_disc=gui_action.disc.c_str();boot_bios=gui_action.bios.c_str();
+#ifdef MERCURYGX2_DISC_M3U
+                if(!gui_discs.empty())boot_disc=gui_discs[0].c_str(); /* 102: playlist: disc 1 */
+#endif
+#if defined(MERCURYGX2_SAVE_PER_GAME) || defined(MERCURYGX2_BACKUP_CART)
+                {   /* 102: the game's own save files (saves/<name>.bkr internal, .bcr cartridge) */
+                    static std::string bkr,bcr;
+                    const std::string base=std::string(MERCURYGX2_BOOT_ROOT "/saves/")+save_base(gui_action.disc);
+                    bkr=base+".bkr";bcr=base+".bcr";
+#ifdef MERCURYGX2_SAVE_PER_GAME
+                    const int seeded=mercury_saturn_seed_backup(bkr.c_str(),MERCURYGX2_BOOT_ROOT "/saves/backup.bin");
+                    mercury_saturn_set_backup_path(bkr.c_str());
+                    WHBLogPrintf("SAVE internal=%s seeded_from_shared=%d",bkr.c_str(),seeded);
+#endif
+#ifdef MERCURYGX2_BACKUP_CART
+                    mercury_saturn_set_cart_backup_path(bcr.c_str());
+                    WHBLogPrintf("SAVE cartridge=%s (used when the game needs no RAM cartridge)",bcr.c_str());
+#endif
+                }
+#endif
             }
+#if defined(MERCURYGX2_SAVE_PER_GAME) || defined(MERCURYGX2_BACKUP_CART)
+            else {
+                mercury_saturn_set_backup_path(MERCURYGX2_BOOT_ROOT "/saves/backup.bin"); /* other boots: shared file, no cartridge */
+#ifdef MERCURYGX2_BACKUP_CART
+                mercury_saturn_set_cart_backup_path(nullptr);
+#endif
+            }
+#endif
 #endif
 #ifdef MERCURYGX2_AUTOTEST
             static char autotest_bios[600];
@@ -1562,6 +1715,18 @@ int main() {
 #endif
             mercury_saturn_set_axes(axes);
         }
+#if defined(MERCURYGX2_GUI) && defined(MERCURYGX2_DISC_M3U)
+        /* 102: the chosen disc goes in after the lid was open 90 frames */
+        if(disc_swap_frames>0 && bios.state()==mercury::IntegrationState::Running && !gui_paused && --disc_swap_frames==0) {
+#ifdef MERCURYGX2_SOUND
+            mgx_sound_worker_wait();
+#endif
+            const int rc=mercury_saturn_change_disc(gui_discs[size_t(disc_swap_to)].c_str());
+            if(!rc)gui_disc=disc_swap_to;
+            WHBLogPrintf("DISC CHANGE insert frame=%llu disc=%d rc=%d %s",static_cast<unsigned long long>(mercury_saturn_frames()),
+                disc_swap_to+1,rc,rc?mgx_disc_error():"");
+        }
+#endif
 #ifdef MERCURYGX2_CPU_COST
         bios.tick(benchmark.active?0:mercury::pad_buttons(input));
 #else
@@ -1680,6 +1845,19 @@ int main() {
 #ifdef MERCURYGX2_AUTOTEST
             if(autotest.started && !autotest.finished) {
                 const unsigned f=unsigned(frame);
+#ifdef MERCURYGX2_LOG_WORKER
+                { /* 0.5.1 (round 104): the game runs on while the log writer is stuck */
+                    static OSTime hang_at=0;
+                    if(autotest.hang_ms && f==autotest.hang_frame && !hang_at) {
+                        hang_at=OSGetSystemTime();mercury::storage_test_hang(autotest.hang_ms);
+                        WHBLogPrintf("AUTOTEST sd_hang frame=%u ms=%u",f,autotest.hang_ms);
+                    }
+                    if(hang_at && f%30==0) {
+                        const unsigned long long e=static_cast<unsigned long long>(OSTicksToMilliseconds(OSGetSystemTime()-hang_at));
+                        if(e<autotest.hang_ms+5000ull)WHBLogPrintf("AUTOTEST hang frame=%u elapsed_ms=%llu",f,e);
+                    }
+                }
+#endif
                 for(unsigned k=0;k<autotest.shot_count;++k)if(autotest.shots[k]==f) {
                     char path[700];mkdir(MERCURYGX2_BOOT_ROOT "/shots",0777);
                     bool ok=false;
@@ -1706,7 +1884,18 @@ int main() {
 #ifdef MERCURYGX2_PC_SAMPLE
                     mgx_pc_sampler_report([](const char *line){WHBLogPrintf("%s",line);},"autotest");
 #endif
+                    if(autotest.stop) { /* the Quit path: backup flush, core stop (no menu in this build) */
+                        WHBLogPrintf("AUTOTEST stop backup_saved=%d",mercury_saturn_flush_backup());
+                        if(autotest.stall_ms) { /* a watched step that lasts stall_ms */
+                            MGX_STOP_WATCH(1);MGX_BOOT_CHECKPOINT("autotest.stall",autotest.stall_ms);
+                            OSSleepTicks(OSMillisecondsToTicks(autotest.stall_ms));MGX_STOP_WATCH(0);
+                        }
+                        bios.reset();
+                        WHBLogPrintf("AUTOTEST stopped");
+                        if(autotest.crash) {WHBLogPrintf("AUTOTEST crash");volatile uintptr_t bad=4;*reinterpret_cast<volatile uint32_t *>(bad)=0x4D475832u;}
+                    }
                     if(FILE *d=std::fopen(MERCURYGX2_BOOT_ROOT "/autotest.done","w")) {std::fprintf(d,"done %u\n",f);std::fclose(d);}
+                    if(autotest.stop)continue; /* nothing of the stopped core is drawn */
                     if(autotest.exit_running) {WHBLogPrintf("AUTOTEST exit with the game running");exit_requested=true;SYSLaunchMenu();continue;}
                 }
             }

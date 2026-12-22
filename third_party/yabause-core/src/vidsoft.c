@@ -114,6 +114,28 @@ void VIDSoftVdp2SetResolution(u16 TVMD);
 void VIDSoftGetGlSize(int *width, int *height);
 void VIDSoftVdp1SwapFrameBuffer(void);
 void VIDSoftVdp1EraseFrameBuffer(Vdp1* regs, u8 * back_framebuffer);
+
+/* Erase window bounds. Yabause erased 16-bit rows up to X3*8+8 (eight
+ * pixels past the window) and took the 8-bit left edge in 8-pixel units.
+ * MERCURYGX2_VDP1_ERASE_EXACT (round 107) takes them as Mednafen's
+ * EraseParams: x from X1*8 words to X3*8 words (exclusive), at least eight
+ * words and one line (its loops are do/while). Sexy Parodius keeps its
+ * character data at x 320..511 of the 16-bit framebuffer with the window
+ * ending at 320; the extra eight pixels broke its checksum and it waited
+ * forever after the player select. */
+#ifdef MERCURYGX2_VDP1_ERASE_EXACT
+#define MGX_ERASE_H(r) ((((r)->EWRR & 0x1FF) + 1) > (((r)->EWLR & 0x1FF) + 1) ? (((r)->EWRR & 0x1FF) + 1) : (((r)->EWLR & 0x1FF) + 1))
+#define MGX_ERASE_X16(r) (((r)->EWLR >> 6) & 0x1F8)
+#define MGX_ERASE_W16(r) ((((r)->EWRR >> 6) & 0x3F8) > MGX_ERASE_X16(r) ? (((r)->EWRR >> 6) & 0x3F8) : MGX_ERASE_X16(r) + 8)
+#define MGX_ERASE_X8(r) (((r)->EWLR >> 5) & 0x3F0)
+#define MGX_ERASE_W8(r) ((((r)->EWRR >> 9) * 16) > MGX_ERASE_X8(r) ? (((r)->EWRR >> 9) * 16) : MGX_ERASE_X8(r) + 16)
+#else
+#define MGX_ERASE_H(r) (((r)->EWRR & 0x1FF) + 1)
+#define MGX_ERASE_X16(r) (((r)->EWLR >> 6) & 0x1F8)
+#define MGX_ERASE_W16(r) ((((r)->EWRR >> 6) & 0x3F8) + 8)
+#define MGX_ERASE_X8(r) (((r)->EWLR >> 6) & 0x1F8)
+#define MGX_ERASE_W8(r) (((r)->EWRR >> 9) * 16)
+#endif
 void VidsoftDrawSprite(Vdp2 * vdp2_regs, u8 * sprite_window_mask, u8* vdp1_front_framebuffer, u8 * vdp2_ram, Vdp1* vdp1_regs, Vdp2* vdp2_lines, u8*color_ram);
 void VIDSoftGetNativeResolution(int *width, int *height, int*interlace);
 void VIDSoftVdp2DispOff(void);
@@ -1036,6 +1058,16 @@ void Vdp2GetInterlaceInfo(int * start_line, int * line_increment)
 {
    if (vdp2_interlace)
    {
+#ifdef MERCURYGX2_INTERLACE_FIELD
+      /* 111: the field with TVSTAT ODD = 1 shows the even lines (Mednafen
+       * vdp2.c: line (VCounter << 1) | !Odd, SurfInterlaceField = !Odd).
+       * Yabause showed the odd ones: games pick the VDP1 field (FBCR DIL)
+       * from ODD, so their double-interlace sprites landed on the lines of
+       * the other field, one line off the VDP2 layers (Cotton Boomerang's
+       * title and character-select portraits woven from two shifted
+       * fields, blurred on the console by the deinterlace pass). */
+      *start_line = vdp2_is_odd_frame ? 0 : 1;
+#else
       if (vdp2_is_odd_frame)
       {
          *start_line = 1;
@@ -1044,6 +1076,7 @@ void Vdp2GetInterlaceInfo(int * start_line, int * line_increment)
       {
          *start_line = 0;
       }
+#endif
 
       *line_increment = 2;
    }
@@ -1145,6 +1178,28 @@ static void FASTCALL Vdp2DrawScroll(vdp2draw_struct *info, Vdp2* lines, Vdp2* re
       num_vertical_cell_scroll_enabled++;
 
    //pre-generate line scroll tables
+#ifdef MERCURYGX2_VDP2_LINE_SCROLL
+   /* 101: the table holds one group per interval (LSS) of the enabled values
+    * in order X, Y, X zoom, 4 bytes each; image line j uses group j / LSS
+    * (Mednafen reads a group at the interval's first line, the other field's
+    * group skipped in double interlace). Yabause did not advance after line 0
+    * with LSS 1: every line used the previous line's group, and with more
+    * than one value enabled the lines between advances read Y and zoom at
+    * the X address (Rayman: a one-line gap between VDP1 and NBG1 parts). */
+   if (info->islinescroll && info->lineinc)
+   {
+      const u32 base = info->linescrolltbl;
+      const u32 bound = 4u * (u32)(((info->islinescroll & 1) != 0) + ((info->islinescroll & 2) != 0) + ((info->islinescroll & 4) != 0));
+      for (j = start_line; j < vdp2height; j++)
+      {
+         u32 a = (base + (u32)(j / info->lineinc) * bound) & 0x7FFFF; /* VDP2 VRAM */
+         if (info->islinescroll & 0x1) { linescrollx_table[j] = (T1ReadLong(ram, a) >> 16) & 0x7FF; a += 4; }
+         if (info->islinescroll & 0x2) { linescrolly_table[j] = ((T1ReadWord(ram, a) & 0x7FF)) + scrolly; a += 4; y = info->y; }
+         if (info->islinescroll & 0x4) { lineszoom_table[j] = (T1ReadLong(ram, a) & 0x7FF00) / (float)65536.0; }
+      }
+   }
+   else
+#endif
    for (j = start_line; j < vdp2height; j++)
    {
       if (info->islinescroll)
@@ -1428,6 +1483,10 @@ static void FASTCALL Vdp2DrawRotationFP(vdp2draw_struct *info, vdp2rotationparam
    ReadLineWindowData(&info->islinewindow, info->wctl, &linewnd0addr, &linewnd1addr, regs);
 
    Vdp2ReadRotationTableFP(info->rotatenum, p, regs, ram);
+#ifdef MERCURYGX2_VDP2_COEF_CRAM
+   p->coefcram = (regs->RAMCTL >> 15) & 1;
+   p->coefcramptr = color_ram;
+#endif
 
    if (!p->coefenab)
    {
@@ -1553,6 +1612,10 @@ static void FASTCALL Vdp2DrawRotationFP(vdp2draw_struct *info, vdp2rotationparam
       if (p2 != NULL)
       {
          Vdp2ReadRotationTableFP(1 - info->rotatenum, p2, regs, ram);
+#ifdef MERCURYGX2_VDP2_COEF_CRAM
+         p2->coefcram = (regs->RAMCTL >> 15) & 1;
+         p2->coefcramptr = color_ram;
+#endif
          GenerateRotatedVarFP(p2, &xmul2, &ymul2, &C2, &F2);
          CalculateRotationValuesFP(p2);
          SetupScreenVars(info, &sinfo2, p2->PlaneAddr, regs);
@@ -1560,7 +1623,12 @@ static void FASTCALL Vdp2DrawRotationFP(vdp2draw_struct *info, vdp2rotationparam
          rcoefx2 = rcoefy2 = 0;
       }
 
+#ifdef MERCURYGX2_VDP2_COEF_CRAM
+      /* Mednafen: CRKTE alone enables the per-dot coefficients */
+      if (!(regs->RAMCTL & 0x8000) && Rbg0CheckRam(regs))//sonic r / all star baseball 97
+#else
       if (Rbg0CheckRam(regs))//sonic r / all star baseball 97
+#endif
       {
          if (p->coefenab && p->coefmode == 0)
          {
@@ -3145,12 +3213,12 @@ static int MercuryVdp1LanesSetup(int split_ok)
 /* Erase rows [r0, r1) of the erase window (MercuryVdp1EraseBody's loops). */
 static void MercuryVdp1EraseRows(Vdp1 *regs, u8 *fb, int r0, int r1)
 {
-   int i, i2, w, h = (regs->EWRR & 0x1FF) + 1;
+   int i, i2, w, h = MGX_ERASE_H(regs);
    if (vdp1pixelsize != 2)
    {  /* 78: 8-bit erase: its width (EWRR >> 9) * 16 is not clamped, so a
          row's erase runs on into the next rows. Each lane writes the
          positions that fall in its own rows; the union is the whole erase. */
-      const int W = vdp1width, x0 = (regs->EWLR >> 6) & 0x1F8, xw = (regs->EWRR >> 9) * 16;
+      const int W = vdp1width, x0 = MGX_ERASE_X8(regs), xw = MGX_ERASE_W8(regs);
       const long lo = (long)r0 * W, hi = (long)r1 * W < 0x3FFFF ? (long)r1 * W : 0x3FFFF; /* erase writes pos < 0x3FFFF */
       if (h > vdp1height) h = vdp1height;
       for (i2 = regs->EWLR & 0x1FF; i2 < h; i2++)
@@ -3164,12 +3232,12 @@ static void MercuryVdp1EraseRows(Vdp1 *regs, u8 *fb, int r0, int r1)
    }
    if (h > vdp1height) h = vdp1height;
    if (h > r1) h = r1;
-   w = ((regs->EWRR >> 6) & 0x3F8) + 8;
+   w = MGX_ERASE_W16(regs);
    if (w > vdp1width) w = vdp1width;
    i2 = regs->EWLR & 0x1FF;
    if (i2 < r0) i2 = r0;
    for (; i2 < h; i2++)
-      for (i = ((regs->EWLR >> 6) & 0x1F8); i < w; i++)
+      for (i = MGX_ERASE_X16(regs); i < w; i++)
          ((u16 *)fb)[(i2 * vdp1width) + i] = regs->EWDR;
 }
 static void MercuryVdp1LaneJob(void *lane)
@@ -3201,7 +3269,17 @@ static void MercuryVdp1LanesJoined(void)
    }
 #endif
    if (mercury_vdp1_lane_count == 2) {
+#ifdef MERCURYGX2_VDP1_LANE_SPAN
+      /* 108: balance when each lane ends, measured from the owner's
+         submission (video_workers.cpp), not the lanes' working time. Lane 1
+         shares core 0 with the sound worker: in Burning Rangers it started
+         late and ended late with the same working time as lane 0, so the
+         rows never moved to core 2 (25-40 % busy) and the owner waited for
+         lane 1 while core 0 ran at ~100 %. Rows only; drawing unchanged. */
+      const unsigned a = mgx_async_last_span_us(0), b = mgx_async_last_span_us(1), rows = (unsigned)MercuryVdp1Rows();
+#else
       const unsigned a = mgx_async_last_us(0), b = mgx_async_last_us(1), rows = (unsigned)MercuryVdp1Rows();
+#endif
       const int step = rows / 32 > 1 ? (int)rows / 32 : 1;
       if (a > b + b / 8 && mercury_vdp1_split > 8) mercury_vdp1_split -= step;
       else if (b > a + a / 8 && mercury_vdp1_split < (int)rows - 8) mercury_vdp1_split += step;
@@ -3210,7 +3288,62 @@ static void MercuryVdp1LanesJoined(void)
 #endif /* VDP1_ASYNC */
 /* Owner-side drawing (no worker): one lane over the live registers, or two
    one after the other (test split). The walk's register results are kept. */
+#ifdef MERCURYGX2_VDP1_MID_AB
+/* Test only (round 112): every owner-side draw runs twice from the same
+ * state, putpixel/getpixel (MGX_VDP1_MID=0) then the mid path, timed in
+ * thread CPU time; framebuffer, VDP1 RAM, registers and lane state of the
+ * two runs are compared. Printed at exit as "VDP1 AB". */
+#include <time.h>
+#include <stdio.h>
+#include <stdlib.h>
+extern int mgx_vdp1_mid;
+static void MercuryVdp1DrawOwnerBody(u8 *ram, Vdp1 *regs, u8 *fb);
+static unsigned long long mgx_ab_draws, mgx_ab_bad_fb, mgx_ab_bad_ram, mgx_ab_bad_regs, mgx_ab_bad_lane, mgx_ab_ns[2];
+static u8 *mgx_ab_buf;
+static unsigned long long mgx_ab_now(void) { struct timespec t; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return (unsigned long long)t.tv_sec * 1000000000ull + (unsigned long long)t.tv_nsec; }
+static void mgx_ab_dump(void)
+{
+   fprintf(stderr, "VDP1 AB draws=%llu old_ms=%.1f mid_ms=%.1f ratio=%.3f bad_fb=%llu bad_ram=%llu bad_regs=%llu bad_lane=%llu\n",
+      mgx_ab_draws, mgx_ab_ns[0] / 1e6, mgx_ab_ns[1] / 1e6, mgx_ab_ns[0] ? (double)mgx_ab_ns[1] / (double)mgx_ab_ns[0] : 0.0,
+      mgx_ab_bad_fb, mgx_ab_bad_ram, mgx_ab_bad_regs, mgx_ab_bad_lane);
+}
 static void MercuryVdp1DrawOwner(u8 *ram, Vdp1 *regs, u8 *fb)
+{
+   enum { FB = 0x40000, RAM = 0x80000 };
+   u8 *b;
+   Vdp1 regs0, regsA;
+   MercuryVdp1Lane lanes0[2], lanesA[2];
+   unsigned long long t;
+   int mid;
+   if (!mgx_ab_buf) { mgx_ab_buf = malloc(2 * FB + 2 * RAM); atexit(mgx_ab_dump); }
+   b = mgx_ab_buf;
+   if (mgx_vdp1_mid < 0) { const char *e = getenv("MGX_VDP1_MID"); mgx_vdp1_mid = (e && (e[0] == '0' || e[0] == '1')) ? e[0] - '0' : 2; }
+   mid = mgx_vdp1_mid;
+   memcpy(b, fb, FB); memcpy(b + 2 * FB, ram, RAM); regs0 = *regs; memcpy(lanes0, mercury_vdp1_lane, sizeof(lanes0));
+   mgx_vdp1_mid = 0;
+   t = mgx_ab_now(); MercuryVdp1DrawOwnerBody(ram, regs, fb); mgx_ab_ns[0] += mgx_ab_now() - t;
+   memcpy(b + FB, fb, FB); memcpy(b + 2 * FB + RAM, ram, RAM); regsA = *regs; memcpy(lanesA, mercury_vdp1_lane, sizeof(lanesA));
+   memcpy(fb, b, FB); memcpy(ram, b + 2 * FB, RAM); *regs = regs0; memcpy(mercury_vdp1_lane, lanes0, sizeof(lanes0));
+   mgx_vdp1_mid = mid;
+   t = mgx_ab_now(); MercuryVdp1DrawOwnerBody(ram, regs, fb); mgx_ab_ns[1] += mgx_ab_now() - t;
+   ++mgx_ab_draws;
+   if (memcmp(b + FB, fb, FB)) ++mgx_ab_bad_fb;
+   if (memcmp(b + 2 * FB + RAM, ram, RAM)) ++mgx_ab_bad_ram;
+   if (memcmp(&regsA, regs, sizeof(Vdp1))) ++mgx_ab_bad_regs;
+   {
+      int k, bad = 0;
+      for (k = 0; k < 2; ++k) {
+         /* the lane state after the rows (the field names are macros here) */
+         const u8 *x = (const u8 *)(&lanesA[k].row1 + 1), *y = (const u8 *)(&mercury_vdp1_lane[k].row1 + 1);
+         bad |= memcmp(x, y, (size_t)((const u8 *)(&lanesA[k] + 1) - x)) != 0;
+      }
+      if (bad) ++mgx_ab_bad_lane;
+   }
+}
+static void MercuryVdp1DrawOwnerBody(u8 *ram, Vdp1 *regs, u8 *fb)
+#else
+static void MercuryVdp1DrawOwner(u8 *ram, Vdp1 *regs, u8 *fb)
+#endif
 {
    const int split = MercuryVdp1TestSplit();
    MercuryVdp1Lane *l = &mercury_vdp1_lane[0];
@@ -5200,6 +5333,9 @@ static void VgBackWhole(void)
 }
 unsigned long long mercury_vg_async_jobs, mercury_vg_async_sync; /* log only */
 extern int mgx_vg_pick_slot(void) __attribute__((weak)); /* video_workers.cpp (VG_CORE0) */
+#ifdef MERCURYGX2_VG_SOUND_DRAIN
+extern void MgxSoundDrain(void); /* scsp.c */
+#endif
 static unsigned mercury_vg_slot = 2;
 #ifdef MERCURYGX2_VG_SPLIT
 static MgxVgPacket *mercury_vg_split_pk;
@@ -5302,6 +5438,9 @@ static void VgDescribe(void)
       MGX_PROFILE_END(MGX_PERF_VG_SNAPSHOT);
       /* 76: slot 2 (the sound core) or slot 3 (behind VDP1 on core 2), picked
          from the VDP1 load; only where the job runs changes */
+#ifdef MERCURYGX2_VG_SOUND_DRAIN
+      MgxSoundDrain(); /* no sound job frozen behind the parts */
+#endif
 #ifdef MERCURYGX2_VG_SPLIT
       mercury_vg_split_pk = pk;
       VgDescribeBegin(pk);
@@ -6209,27 +6348,26 @@ static void MercuryVdp1EraseBody(Vdp1 *regs,u8 *back_framebuffer)
    if (((regs->FBCR & 2) == 0) || Vdp1External.manualerase)
    {
 #endif
-      h = (regs->EWRR & 0x1FF) + 1;
+      h = MGX_ERASE_H(regs);
       if (h > vdp1height) h = vdp1height;
-      w = ((regs->EWRR >> 6) & 0x3F8) + 8;
+      w = MGX_ERASE_W16(regs);
       if (w > vdp1width) w = vdp1width;
 
       if (vdp1pixelsize == 2)
       {
          for (i2 = (regs->EWLR & 0x1FF); i2 < h; i2++)
          {
-            for (i = ((regs->EWLR >> 6) & 0x1F8); i < w; i++)
+            for (i = MGX_ERASE_X16(regs); i < w; i++)
                ((u16 *)back_framebuffer)[(i2 * vdp1width) + i] = regs->EWDR;
          }
       }
       else
       {
-         w = regs->EWRR >> 9;
-         w *= 16;
+         w = MGX_ERASE_W8(regs);
 
          for (i2 = (regs->EWLR & 0x1FF); i2 < h; i2++)
          {
-            for (i = ((regs->EWLR >> 6) & 0x1F8); i < w; i++)
+            for (i = MGX_ERASE_X8(regs); i < w; i++)
             {
                int pos = (i2 * vdp1width) + i;
 

@@ -55,13 +55,16 @@ App::App(Font &font, Settings &settings, Paths paths, Lang lang, std::string ver
         unsigned cues=0;
         const auto sub=list_folders(def, cues);
         if(cues || !sub.empty()) settings_.games_dir=def;
-        else if(!paths_.usb_root.empty()) {
-            /* 0.3.1: or the same folder on a USB drive */
-            for(const char *rel : {"mercurygx2/games", "games"}) {
-                const std::string usb=paths_.usb_root + rel;
-                unsigned n=0;
-                const auto in=list_folders(usb, n);
-                if(n || !in.empty()) {settings_.games_dir=usb;break;}
+        else {
+            /* 0.3.1: or the same folder on a USB drive (0.5.1: either one) */
+            for(const std::string *drive : {&paths_.usb_root, &paths_.usb2_root}) {
+                if(drive->empty() || !settings_.games_dir.empty()) continue;
+                for(const char *rel : {"mercurygx2/games", "games"}) {
+                    const std::string usb=*drive + rel;
+                    unsigned n=0;
+                    const auto in=list_folders(usb, n);
+                    if(n || !in.empty()) {settings_.games_dir=usb;break;}
+                }
             }
         }
         if(settings_.games_dir.empty()) welcome_=true;
@@ -109,8 +112,9 @@ void App::covers_changed() {
     dirty_=true;
 }
 
-void App::enter_pause(const std::string &game) {
+void App::enter_pause(const std::string &game, int discs, int disc) {
     pause_game_=game;pause_focus_=0;screen_=Screen::Pause;dirty_=true;
+    pause_discs_=discs;pause_disc_=pause_pick_=disc;
     swallow_=true; /* the press (or touch) that opened the pause must not act on it */
 }
 
@@ -130,11 +134,11 @@ uint32_t App::navigation(const UiInput &in, double dt) {
     constexpr uint32_t dirs=B_UP | B_DOWN | B_LEFT | B_RIGHT | B_L | B_R;
     uint32_t nav=in.pressed;
     const uint32_t held=in.held & dirs;
-    if(in.pressed & dirs) {repeat_button_=in.pressed & dirs;repeat_time_=0;}
+    if(in.pressed & dirs) {repeat_button_=in.pressed & dirs;repeat_time_=0;repeating_=false;}
     else if(held && (held & repeat_button_)) {
         repeat_time_+=dt;
-        if(repeat_time_ >= repeat_delay) {nav|=repeat_button_ & held;repeat_time_-=repeat_rate;}
-    } else repeat_button_=0;
+        if(repeat_time_ >= repeat_delay) {nav|=repeat_button_ & held;repeat_time_-=repeat_rate;repeating_=true;}
+    } else {repeat_button_=0;repeating_=false;}
     return nav;
 }
 
@@ -146,7 +150,7 @@ Action App::update(const UiInput &in, double dt) {
         if(catalog_.games().size() != before || !catalog_.scanning()) dirty_=true;
         if(!catalog_.scanning()) {
             const auto &g=catalog_.games();
-            for(size_t k=0;k < g.size();++k) if(g[k].path == settings_.last_game) {selected_=int(k);scroll_=float(k);}
+            for(size_t k=0;k < g.size();++k) if(g[k].path == settings_.last_game) {selected_=int(k);scroll_=rest_scroll();}
         }
     }
     if(swallow_) {
@@ -215,8 +219,17 @@ Action App::update(const UiInput &in, double dt) {
         if(selected_ > scroll_ + 7) target=float(selected_ - 7);
     }
     const float diff=target - scroll_;
-    if(std::fabs(diff) > 0.002f) {scroll_+=diff * float(std::min(1.0, dt * 12));dirty_=true;}
-    else {if(scroll_ != target) dirty_=true;scroll_=target;}
+    if(std::fabs(diff) > 0.002f) {
+        float step=diff * float(std::min(1.0, dt * 12));
+        /* 0.5.1: while a direction repeats, at least the speed of the repeat
+           (one item per repeat_rate): each repeat used to restart the ease
+           out, so the list moved in pulses (fast, slow, fast) */
+        if(repeating_) {
+            const float v=std::min(float(dt / repeat_rate), std::fabs(diff));
+            if(std::fabs(step) < v) step=std::copysign(v, diff);
+        }
+        scroll_+=step;dirty_=true;
+    } else {if(scroll_ != target) dirty_=true;scroll_=target;}
     moving_=scroll_ != target;
     /* 0.3.1: covers are read and reduced on idle frames, nearest to the
        selection first, one per frame, so that moving through the list never
@@ -240,6 +253,19 @@ Action App::update(const UiInput &in, double dt) {
         }
     }
     return a;
+}
+
+/* 0.5.1: first row (grid, list) or centre (carousel) that shows the
+   selection with the view full: the last game played used to open at the
+   top of the list with empty space below it */
+float App::rest_scroll() const {
+    const int n=int(catalog_.games().size());
+    if(settings_.view == 0) return float(selected_);
+    if(settings_.view == 1) {
+        const int rows=(n + 4) / 5;
+        return float(std::clamp(selected_ / 5, 0, std::max(0, rows - 2)));
+    }
+    return float(std::clamp(selected_ - 3, 0, std::max(0, n - 8)));
 }
 
 Action App::boot(const Game &g) {
@@ -294,7 +320,7 @@ Action App::browser(uint32_t nav, const UiInput &) {
     }
     if(nav & B_X) {
         settings_.view=(settings_.view + 1) % 3;
-        scroll_=settings_.view == 0 ? float(selected_) : settings_.view == 1 ? float(selected_ / 5) : float(std::max(0, selected_ - 3));
+        scroll_=rest_scroll();
         save_settings();
     }
     if(nav & B_Y) rescan();
@@ -357,18 +383,38 @@ Action App::settings_screen(uint32_t nav) {
     return Action{};
 }
 
-bool App::on_usb(const std::string &path) const {
-    return !paths_.usb_root.empty() && path.compare(0, paths_.usb_root.size(), paths_.usb_root) == 0;
+static bool under(const std::string &path, const std::string &root) {
+    return !root.empty() && path.compare(0, root.size(), root) == 0;
 }
 
-const std::string &App::root_of(const std::string &path) const {return on_usb(path) ? paths_.usb_root : paths_.sd_root;}
+bool App::on_usb(const std::string &path) const {return under(path, paths_.usb_root) || under(path, paths_.usb2_root);}
 
-/* "SD card/mercurygx2/games", "USB drive/games" */
+const std::string &App::root_of(const std::string &path) const {
+    if(under(path, paths_.usb_root)) return paths_.usb_root;
+    if(under(path, paths_.usb2_root)) return paths_.usb2_root;
+    return paths_.sd_root;
+}
+
+/* 0.5.1: the storage devices other than the one holding path (SD card,
+   first and second USB drive), in that order */
+std::vector<const std::string *> App::other_devices(const std::string &path) const {
+    std::vector<const std::string *> out;
+    const std::string &own=root_of(path);
+    for(const std::string *d : {&paths_.sd_root, &paths_.usb_root, &paths_.usb2_root})
+        if(!d->empty() && d != &own) out.push_back(d);
+    return out;
+}
+
+const char *App::device_name(const std::string &root) const {
+    return &root == &paths_.usb_root ? t_.usb_drive : &root == &paths_.usb2_root ? t_.usb_drive2 : t_.sd_card;
+}
+
+/* "SD card/mercurygx2/games", "USB drive/games", "USB drive 2/games" */
 std::string App::shown_path(const std::string &path) const {
     const std::string &root=root_of(path);
     std::string rest=path.size() > root.size() ? path.substr(root.size()) : std::string();
     if(!rest.empty() && rest[0] != '/') rest="/" + rest;
-    return std::string(on_usb(path) ? t_.usb_drive : t_.sd_card) + rest;
+    return std::string(device_name(root)) + rest;
 }
 
 void App::open_folder(const std::string &path) {
@@ -386,8 +432,10 @@ void App::open_folder(const std::string &path) {
 Action App::folder_screen(uint32_t nav) {
     const std::string &root=root_of(folder_path_);
     const bool at_root=folder_path_ == root;
-    const bool other=at_root && !paths_.usb_root.empty();  // 0.3.1: row 1 opens the other device
-    const int extra=at_root && !other ? 1 : 2;  // "use this folder" (+ "parent folder" or other device)
+    /* 0.3.1: at a device root, the rows after "use this folder" open the
+       other devices (0.5.1: up to two, SD card and the USB drives) */
+    const auto others=at_root ? other_devices(folder_path_) : std::vector<const std::string *>{};
+    const int extra=at_root ? 1 + int(others.size()) : 2;  // "use this folder" + other devices, or + "parent folder"
     const int rows=extra + int(folders_.size());
     if(nav & B_UP) folder_focus_=(folder_focus_ + rows - 1) % rows;
     if(nav & B_DOWN) folder_focus_=(folder_focus_ + 1) % rows;
@@ -404,7 +452,7 @@ Action App::folder_screen(uint32_t nav) {
     else if(nav & B_A) {
         if(folder_focus_ == 0) use();
         else if(!at_root && folder_focus_ == 1) open_folder(parent_folder(folder_path_, root));
-        else if(other && folder_focus_ == 1) open_folder(on_usb(folder_path_) ? paths_.sd_root : paths_.usb_root);
+        else if(at_root && folder_focus_ < extra) open_folder(*others[size_t(folder_focus_ - 1)]);
         else open_folder(folders_[size_t(folder_focus_ - extra)].path);
     } else if(nav & B_B) {
         if(!at_root) open_folder(parent_folder(folder_path_, root));
@@ -413,19 +461,39 @@ Action App::folder_screen(uint32_t nav) {
     return Action{};
 }
 
+namespace {
+/* pause rows: resume, game screen, picture shape (0.3.1), frameskip,
+   controller (0.4.1), disc (102, playlist games only), quit. Settings rows
+   hold their R_ number, the others these: */
+constexpr int P_RESUME=-1, P_CONTROLS=-2, P_DISC=-3, P_QUIT=-4;
+int pause_row_count(int discs) {return discs > 1 ? 7 : 6;}
+int pause_row(int k, int discs) {
+    static const int six[6]={P_RESUME, R_SCREEN, R_ASPECT, R_FRAMESKIP, P_CONTROLS, P_QUIT};
+    static const int seven[7]={P_RESUME, R_SCREEN, R_ASPECT, R_FRAMESKIP, P_CONTROLS, P_DISC, P_QUIT};
+    return discs > 1 ? seven[k] : six[k];
+}
+}
+
 Action App::pause_screen(uint32_t nav) {
-    /* rows: resume, game screen, picture shape (0.3.1), frameskip,
-       controller (0.4.1), quit */
-    static const int rows[6]={-1, R_SCREEN, R_ASPECT, R_FRAMESKIP, -1, -1};
-    if(nav & B_UP) pause_focus_=(pause_focus_ + 5) % 6;
-    if(nav & B_DOWN) pause_focus_=(pause_focus_ + 1) % 6;
+    const int n=pause_row_count(pause_discs_);
+    if(nav & B_UP) pause_focus_=(pause_focus_ + n - 1) % n;
+    if(nav & B_DOWN) pause_focus_=(pause_focus_ + 1) % n;
     Action a;
-    const int row=rows[pause_focus_];
+    const int row=pause_row(pause_focus_, pause_discs_);
     const ActionType changed=row == R_FRAMESKIP ? ActionType::FrameskipChanged : ActionType::ScreenChanged;
     if((nav & (B_LEFT | B_RIGHT)) && row >= 0) {change_setting(row, (nav & B_RIGHT) ? 1 : -1);a.type=changed;}
+    if((nav & (B_LEFT | B_RIGHT)) && row == P_DISC) {
+        pause_pick_=(pause_pick_ + pause_discs_ + ((nav & B_RIGHT) ? 1 : -1)) % pause_discs_;dirty_=true;
+    }
     if(nav & B_A) {
-        if(pause_focus_ == 0) a.type=ActionType::Resume;
-        else if(pause_focus_ == 4) {open_controls(Screen::Pause);return a;}
+        if(row == P_RESUME) a.type=ActionType::Resume;
+        else if(row == P_CONTROLS) {open_controls(Screen::Pause);return a;}
+        else if(row == P_DISC) {
+            /* 102: the lid opens now; the game resumes and the frontend
+               inserts the chosen disc a moment later */
+            if(pause_pick_ != pause_disc_) {a.type=ActionType::ChangeDisc;a.disc_index=pause_pick_;pause_disc_=pause_pick_;}
+            return a;
+        }
         else if(row >= 0) {change_setting(row, 1);a.type=changed;}
         else {a.type=ActionType::QuitGame;screen_=Screen::Browser;}
     }
@@ -605,10 +673,10 @@ void App::draw_badges(Canvas &c, int x, int y, const Game &g) {
     }
 }
 
-App::CoverEntry &App::cover_entry(const Game &g) {
+App::CoverEntry &App::cover_entry(const Game &g, bool load) {
     auto &e=covers_[g.path];
     e.used=++cover_clock_;
-    if(!e.tried) {
+    if(!e.tried && load) {
         e.tried=true;
         const std::string base=paths_.covers_dir + "/";
         const std::string names[]={g.name, g.product};
@@ -639,7 +707,7 @@ App::CoverEntry &App::cover_entry(const Game &g) {
     return covers_[g.path];
 }
 
-bool App::has_cover(const Game &g) {return !cover_entry(g).base.empty();}
+bool App::has_cover(const Game &g) {return !cover_entry(g, !fast_nav()).base.empty();}
 
 const Image *App::cover(const Game &g, int max_w, int max_h) {
     CoverEntry &e=cover_entry(g);
@@ -681,7 +749,7 @@ void App::draw_title_face(Canvas &c, Rect r, const Game &g) {
 /* 0.3.1: the title card drawn once per size into an image whose pixels
    outside the stepped corners are transparent */
 const Image *App::title_face(const Game &g, int size, bool create) {
-    CoverEntry &e=cover_entry(g);
+    CoverEntry &e=cover_entry(g, false); /* the callers read the cover first */
     const std::string name=display_name(g);
     if(e.face_name != name) {e.faces.clear();e.face_name=name;}
     auto it=e.faces.find(size);
@@ -709,7 +777,11 @@ void App::draw_card(Canvas &c, Rect r, const Game &g, unsigned op, bool focused)
     const int u=std::max(2, r.w / 90);
     /* 0.3.0: the cover fits inside the card (no crop), with a margin */
     const int inset=card_inset(r.w);
-    CoverEntry &e=cover_entry(g);
+    /* 0.5.1: no cover read while the view moves or a direction repeats: a
+       PNG/JPEG decode in the frame (tens of ms on the console) made every
+       step of a held direction stutter. Those cards show the title until
+       the view stops (or the idle read-ahead gets them). */
+    CoverEntry &e=cover_entry(g, !fast_nav());
     if(!e.base.empty()) {
         c.fill_pixel(r, u, rgb(0x111318));
         const int mw=r.w - 2 * inset, mh=r.h - 2 * inset;
@@ -775,7 +847,7 @@ void App::draw_grid(Canvas &c) {
     c.clip(Rect{0, 96, W, H - 96 - 58});
     for(int k=0;k < n;++k) {
         const int row=k / cols, col=k % cols;
-        const int y=top + int((row - scroll_) * row_h);
+        const int y=top + int(std::floor((row - scroll_) * row_h));
         if(y < -card || y > H) continue;
         const Rect r{x0 + col * (card + gap), y, card, card};
         draw_card(c, r, games[size_t(k)], 255, k == selected_);
@@ -793,7 +865,7 @@ void App::draw_list(Canvas &c) {
     const int n=int(games.size()), row_h=62, x=48, w=700, top=108;
     c.clip(Rect{0, 96, W, H - 96 - 58});
     for(int k=0;k < n;++k) {
-        const int y=top + int((k - scroll_) * row_h);
+        const int y=top + int(std::floor((k - scroll_) * row_h));
         if(y < 40 || y > H) continue;
         const Rect r{x, y, w, row_h - 8};
         const bool f=k == selected_;
@@ -842,6 +914,10 @@ void App::draw_browser(Canvas &c) {
     else if(settings_.view == 1) draw_grid(c);
     else draw_list(c);
     draw_hints(c, {{"A", t_.play}, {"X", std::string(t_.view) + ": " + views[settings_.view % 3]}, {"-", t_.settings}, {"+", t_.exit}});
+    if(settings_.view != 0) { /* 0.5.1: position in the list (the carousel shows it under the name) */
+        const std::string count=format(t_.count_fmt, unsigned(selected_ + 1), unsigned(games.size()));
+        font_.draw(c, W - 44 - font_.measure(count, 24), H - 42, count, 24, c_dim);
+    }
 }
 
 /* pixel triangle (steps of 2 pixels) */
@@ -895,7 +971,7 @@ void App::draw_folder(Canvas &c) {
     draw_header(c, t_.choose_folder);
     const std::string &root=root_of(folder_path_);
     const bool at_root=folder_path_ == root;
-    const bool other=at_root && !paths_.usb_root.empty();
+    const auto others=at_root ? other_devices(folder_path_) : std::vector<const std::string *>{};
     const Rect p{140, 106, 1000, 540};
     panel(c, p);
     int y0=p.y + 18;
@@ -907,7 +983,7 @@ void App::draw_folder(Canvas &c) {
     const std::string shown=shown_path(folder_path_);
     font_.draw(c, p.x + 30, y0, font_.fit(shown, 24, p.w - 60), 24, c_mid);
     y0+=40;
-    const int extra=at_root && !other ? 1 : 2, rows=extra + int(folders_.size());
+    const int extra=at_root ? 1 + int(others.size()) : 2, rows=extra + int(folders_.size());
     const int visible=welcome_ ? 6 : 7;
     if(folder_focus_ > folder_top_ + visible - 1) folder_top_=folder_focus_ - visible + 1;
     for(int k=folder_top_;k < std::min(rows, folder_top_ + visible);++k) {
@@ -920,7 +996,7 @@ void App::draw_folder(Canvas &c) {
             label=std::string(t_.use_folder) + "  ·  " + (folder_cues_ == 1 ? std::string(t_.games_here_1) : folder_cues_ ? format(t_.games_here_n, folder_cues_) : std::string(t_.with_subfolders));
             col=f ? c_white : c_mid;
         } else if(!at_root && k == 1) label=std::string(".. ") + t_.up_folder;
-        else if(other && k == 1) label=std::string("» ") + (on_usb(folder_path_) ? t_.sd_card : t_.usb_drive);
+        else if(at_root && k < extra) label=std::string("» ") + device_name(*others[size_t(k - 1)]);
         else label=folders_[size_t(k - extra)].name;
         font_.draw(c, r.x + 24, r.y + 10, font_.fit(label, 25, r.w - 48), 25, col, f);
         hits_.push_back(Hit{r, H_FOLDER, k});
@@ -950,19 +1026,28 @@ void App::draw_pause(Canvas &c) {
     const Rect p{290, 110, 700, 530};
     panel(c, p);
     font_.draw(c, p.x + 36, p.y + 28, font_.fit(pause_game_, 30, p.w - 72), 30, c_text, true);
-    const std::string rows[]={t_.resume, std::string(t_.s_screen), std::string(t_.s_aspect), std::string(t_.s_frameskip), t_.s_controls, t_.quit_game};
-    static const int setting[6]={-1, R_SCREEN, R_ASPECT, R_FRAMESKIP, -1, -1};
-    for(int k=0;k < 6;++k) {
-        const Rect r{p.x + 18, p.y + 84 + k * 62, p.w - 36, 56};
+    const int n=pause_row_count(pause_discs_), step=n > 6 ? 54 : 62, hgt=n > 6 ? 50 : 56;
+    for(int k=0;k < n;++k) {
+        const int role=pause_row(k, pause_discs_);
+        const std::string label=role == P_RESUME ? std::string(t_.resume) : role == P_CONTROLS ? std::string(t_.s_controls) :
+                                role == P_DISC ? std::string(t_.s_disc) : role == P_QUIT ? std::string(t_.quit_game) :
+                                role == R_SCREEN ? std::string(t_.s_screen) : role == R_ASPECT ? std::string(t_.s_aspect) : std::string(t_.s_frameskip);
+        const Rect r{p.x + 18, p.y + 84 + k * step, p.w - 36, hgt};
         const bool f=k == pause_focus_;
         if(f) focus_box(c, r);
-        font_.draw(c, r.x + 26, r.y + 12, rows[k], 28, f ? c_text : c_dim, f);
+        font_.draw(c, r.x + 26, r.y + (hgt - 32) / 2, label, 28, f ? c_text : c_dim, f);
         hits_.push_back(Hit{r, H_PAUSE, k});
-        if(k == 4) draw_arrow(c, r.x + r.w - 28, r.y + r.h / 2, 10, true, f ? c_white : c_faint);
-        if(setting[k] >= 0) {
-            const std::string v=setting_value(setting[k]);
+        if(role == P_CONTROLS) draw_arrow(c, r.x + r.w - 28, r.y + r.h / 2, 10, true, f ? c_white : c_faint);
+        if(role >= 0 || role == P_DISC) {
+            std::string v;
+            if(role == P_DISC) {
+                char buf[64];
+                std::snprintf(buf, sizeof(buf), t_.disc_fmt, pause_pick_ + 1, pause_discs_);
+                v=buf;
+                if(pause_pick_ == pause_disc_) v+=std::string(" ") + t_.disc_in;
+            } else v=setting_value(role);
             const int vw=font_.measure(v, 26, f), right=r.x + r.w - 30;
-            font_.draw(c, right - 40 - vw, r.y + 13, v, 26, f ? c_text : c_dim, f);
+            font_.draw(c, right - 40 - vw, r.y + (hgt - 30) / 2, v, 26, f ? c_text : c_dim, f);
             if(f) {
                 draw_arrow(c, right - 70 - vw, r.y + r.h / 2, 10, false, c_white);
                 draw_arrow(c, right - 12, r.y + r.h / 2, 10, true, c_white);

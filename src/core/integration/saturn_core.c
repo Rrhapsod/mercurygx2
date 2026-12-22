@@ -16,6 +16,9 @@
 #ifdef MERCURYGX2_PARALLEL_VIDEO
 #include "video_workers.h"
 #endif
+#ifdef MERCURYGX2_SOUND_CORE
+#include "sound_worker.h"
+#endif
 #include "yabause.h"
 #include "vdp2.h"
 #include "vidsoft.h"
@@ -29,6 +32,9 @@
 #include "cs0.h"
 #include "scsp.h"
 #include "scu.h"
+#ifdef MERCURYGX2_DISC_M3U
+#include "cs2.h"
+#endif
 #include <stdio.h>
 /* 0.4.1: the SH-2 cache model with the Seta core for the next boot (games
    that need it: disc_image.c mgx_cache_auto) */
@@ -117,7 +123,108 @@ void mercury_saturn_set_backup_path(const char *path)
     backup_path[0] = 0;
     if (path && *path && strlen(path) + 5 < sizeof(backup_path)) strcpy(backup_path, path);
 }
+#ifdef MERCURYGX2_SAVE_PER_GAME
+int mercury_saturn_seed_backup(const char *path, const char *seed)
+{
+    char tmp[600];
+    static u8 buffer[0x10000];
+    FILE *f;
+    size_t n;
+    int ok;
+    if (!path || !*path || !seed || !*seed || strlen(path) + 5 > sizeof(tmp)) return 0;
+    if ((f = fopen(path, "rb")) != NULL) { fclose(f); return 0; }
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    if ((f = fopen(tmp, "rb")) != NULL) { fclose(f); return 0; } /* start recovers it */
+    if ((f = fopen(seed, "rb")) == NULL) return 0;
+    n = fread(buffer, 1, sizeof(buffer), f);
+    fclose(f);
+    if (n != sizeof(buffer)) return 0; /* not a 64 KiB backup file: start formats */
+    if ((f = fopen(tmp, "wb")) == NULL) return -1;
+    ok = fwrite(buffer, 1, sizeof(buffer), f) == sizeof(buffer);
+    ok = (fclose(f) == 0) && ok;
+    if (!ok) { remove(tmp); return -1; }
+    return rename(tmp, path) == 0 ? 1 : -1;
+}
+#endif
+#ifdef MERCURYGX2_BACKUP_CART
+static char cart_path[512];
+static u32 cart_sum; /* contents at start or at the last write */
+void mercury_saturn_set_cart_backup_path(const char *path)
+{
+    cart_path[0] = 0;
+    if (path && *path && strlen(path) + 5 < sizeof(cart_path)) strcpy(cart_path, path);
+}
+static int cart_ready(void)
+{
+    return active && CartridgeArea && CartridgeArea->carttype == CART_BACKUPRAM4MBIT && CartridgeArea->bupram && cart_path[0];
+}
+static u32 cart_checksum(void)
+{
+    /* FNV-1a over 32-bit words: a pause costs ~1 ms, no copy */
+    const u32 *w = (const u32 *)CartridgeArea->bupram;
+    u32 h = 2166136261u, i;
+    for (i = 0; i < 0x100000 / 4; ++i) h = (h ^ w[i]) * 16777619u;
+    return h;
+}
+static int flush_cart(void)
+{
+    char tmp[sizeof(cart_path) + 4];
+    static u8 chunk[0x10000];
+    FILE *f;
+    u32 i, at, sum;
+    int ok = 1;
+    if (!cart_ready()) return 0;
+    sum = cart_checksum();
+    if (sum == cart_sum) return 0;
+    snprintf(tmp, sizeof(tmp), "%s.tmp", cart_path);
+    if ((f = fopen(tmp, "wb")) == NULL) return -1;
+    for (at = 0; at < 0x100000 && ok; at += sizeof(chunk)) {
+        for (i = 0; i < sizeof(chunk); ++i) chunk[i] = T1ReadByte(CartridgeArea->bupram, at + i);
+        ok = fwrite(chunk, 1, sizeof(chunk), f) == sizeof(chunk);
+    }
+    ok = (fclose(f) == 0) && ok;
+    if (!ok) { remove(tmp); return -1; }
+    remove(cart_path);
+    if (rename(tmp, cart_path) != 0) return -1;
+    cart_sum = sum;
+    return 1;
+}
+#endif
+#ifdef MERCURYGX2_DISC_M3U
+static char swap_path[512];
+int mercury_saturn_tray_open(void)
+{
+    if (!active) return -1;
+    mgx_disc_set_tray(1);
+    return 0;
+}
+int mercury_saturn_change_disc(const char *path)
+{
+    if (!active || !path || strlen(path) >= sizeof(swap_path)) return -1;
+    strcpy(swap_path, path); /* the drive keeps using the name */
+    Cs2ChangeCDCore(CDCORE_ISO, swap_path);
+    if (!mgx_disc_error()[0]) return 0;
+    /* the image did not open: leave the drive empty (no disc; the disc
+       error would stop the game at the next frame) so another can go in */
+    swap_path[0] = 0;
+    Cs2ChangeCDCore(CDCORE_ISO, swap_path);
+    error[0] = 0;
+    return -1;
+}
+#endif
+static int flush_internal(void);
 int mercury_saturn_flush_backup(void)
+{
+    const int r = flush_internal();
+#ifdef MERCURYGX2_BACKUP_CART
+    const int c = flush_cart();
+    if (r < 0 || c < 0) return -1;
+    return r | c;
+#else
+    return r;
+#endif
+}
+static int flush_internal(void)
 {
     char tmp[sizeof(backup_path) + 4];
     static u8 buffer[0x10000];
@@ -143,13 +250,32 @@ void mercury_saturn_stop(void)
 {
     /* 78: each step leaves a durable checkpoint (HOME -> Close during a game
        froze before any later log line in physical 77) */
+    MGX_STOP_WATCH(1); /* 0.5.1: a step that does not end is reported (STOP STALL) */
     MGX_BOOT_CHECKPOINT("core.stop.begin", active);
+    MGX_HEAP_CHECK("stop",0); /* 0.5.1: the heap before anything is freed */
     MGX_MEMORY_STOP();
     if (active) {
         PerPortReset();
         if (mercury_saturn_flush_backup() < 0) YuiErrorMsg("Backup RAM save failed");
         MGX_BOOT_CHECKPOINT("core.stop.backup", 0);
         bupfilename = NULL; /* saved above (atomically); DeInit must not rewrite it */
+#ifdef MERCURYGX2_BACKUP_CART
+        if (CartridgeArea) CartridgeArea->filename = NULL; /* same for the backup cartridge */
+#endif
+        /* 0.5.1 (round 103): every helper thread idle or ended before the
+           core frees anything (physical 93 and 95 froze after core.stop.sh2):
+           the last sound job, the VDP1/VDP2 jobs in flight, then the disc
+           read-ahead thread. */
+#ifdef MERCURYGX2_SOUND_CORE
+        mgx_sound_worker_wait();
+#endif
+#ifdef MERCURYGX2_PARALLEL_VIDEO
+        mgx_video_workers_quiesce(); /* the threads end at the end (the owner stays on its core) */
+        MGX_BOOT_CHECKPOINT("core.stop.threads", 0);
+#endif
+#if defined(MERCURYGX2_DISC_BOOT) && defined(MERCURYGX2_DISC_AHEAD)
+        mgx_disc_quiesce();
+#endif
         YabauseDeInit();
         active = 0;
         MGX_BOOT_CHECKPOINT("core.stop.deinit", 0);
@@ -163,6 +289,8 @@ void mercury_saturn_stop(void)
     mgx_video_workers_shutdown();
     MGX_BOOT_CHECKPOINT("core.stop.workers", 0);
 #endif
+    MGX_HEAP_CHECK("stopped",0);
+    MGX_STOP_WATCH(0);
 }
 
 int mercury_saturn_start(const uint8_t *bios, size_t size, unsigned region, unsigned ram_mib)
@@ -222,6 +350,18 @@ int mercury_saturn_start_disc(const uint8_t *bios, size_t size, unsigned region,
     init.regionid = region;
     init.videoformattype = region == 12;
     init.carttype = ram_mib == 4 ? CART_DRAM32MBIT : ram_mib == 1 ? CART_DRAM8MBIT : CART_NONE;
+#ifdef MERCURYGX2_BACKUP_CART
+    if (init.carttype == CART_NONE && cart_path[0]) {
+        /* 102: games without a RAM cartridge get the backup cartridge */
+        char tmp[sizeof(cart_path) + 4];
+        FILE *f = fopen(cart_path, "rb");
+        snprintf(tmp, sizeof(tmp), "%s.tmp", cart_path);
+        if (f) fclose(f);
+        else rename(tmp, cart_path);
+        init.carttype = CART_BACKUPRAM4MBIT;
+        init.cartpath = cart_path;
+    }
+#endif
 #ifdef MERCURYGX2_SETA_CORE
     mgx_seta_configure();
     init.sh2coretype = MERCURY_SH2.id;
@@ -265,6 +405,7 @@ int mercury_saturn_start_disc(const uint8_t *bios, size_t size, unsigned region,
     if (rc == 0 && line_slices) YabauseSetDecilineMode(0);
 #endif
     MGX_BOOT_CHECKPOINT("core.init.after",(uint32_t)rc);
+    MGX_HEAP_CHECK("start",0); /* 0.5.1 (round 103) */
     external_bios = NULL;
     if (rc != 0 || error[0] || !MercuryScspReady() || SH2Core != &MERCURY_SH2 || M68K != &M68KMusashi ||
         VIDCore != &VIDSoft || yabsys.emulatebios || yabsys.usequickload || yabsys.UseThreads) {
@@ -274,6 +415,9 @@ int mercury_saturn_start_disc(const uint8_t *bios, size_t size, unsigned region,
         if (!error[0]) YuiErrorMsg("Core initialization failed");
         mercury_saturn_stop(); return -1;
     }
+#ifdef MERCURYGX2_BACKUP_CART
+    if (cart_ready()) cart_sum = cart_checksum();
+#endif
     MGX_MEMORY_START(ram_mib);
     /* A native pad packet, with upstream button handlers. No host key registry
        or allocation is needed; the SMPC consumes this standard 4-byte packet. */

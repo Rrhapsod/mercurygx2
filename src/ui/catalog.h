@@ -30,7 +30,14 @@ unsigned region_for(const std::string &areas);
 // North America, Japan, Europe; only regions the disc's area symbols accept.
 std::vector<unsigned> region_candidates(const std::string &areas, const std::string &name);
 // Reads the IP.BIN fields of a .cue's first data track. False when unreadable.
+// 102: for a .m3u playlist, the fields of its first disc.
 bool read_disc_header(const std::string &cue, std::string &product, std::string &areas);
+// 102: the discs of a .m3u playlist (one image per line, relative to the
+// playlist's folder or absolute; # comments and blank lines skipped; at most
+// 16). Empty when the file cannot be read.
+std::vector<std::string> read_playlist(const std::string &m3u);
+// 102: true for a .m3u file name.
+bool is_playlist(const std::string &path);
 
 class Catalog {
 public:

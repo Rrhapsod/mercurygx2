@@ -7,7 +7,9 @@
 namespace mercury::net {
 
 namespace {
+constexpr const char *repo_url="https://raw.githubusercontent.com/libretro-thumbnails/Sega_-_Saturn/master/";
 constexpr const char *base_url="https://raw.githubusercontent.com/libretro-thumbnails/Sega_-_Saturn/master/Named_Boxarts/";
+bool is_png(const std::vector<uint8_t> &b) {return b.size() > 8 && !std::memcmp(b.data(), "\x89PNG\r\n\x1a\n", 8);}
 bool exists(const std::string &path) {struct stat st;return stat(path.c_str(), &st) == 0;}
 std::string lower(std::string s) {for(char &c : s) if(c >= 'A' && c <= 'Z') c=char(c - 'A' + 'a');return s;}
 std::string libretro_name(const std::string &name) {
@@ -20,6 +22,12 @@ std::string libretro_name(const std::string &name) {
 std::string title_of(const std::string &n) {
     const size_t p=n.find(" (");
     return lower(p == std::string::npos ? n : n.substr(0, p));
+}
+/* 0.5.1 (round 105): the title without its subtitle: "vampire savior - the
+   lord of vampire" -> "vampire savior" */
+std::string main_title(const std::string &title) {
+    const size_t p=title.find(" - ");
+    return p == std::string::npos ? title : title.substr(0, p);
 }
 std::string first_tag(const std::string &n) {
     const size_t a=n.find('('), b=a == std::string::npos ? a : n.find(')', a);
@@ -56,7 +64,62 @@ std::string CoverFetch::best_match(const std::string &name, const std::vector<st
         const std::string base=f.substr(0, f.size() - 4);
         if(title_of(base) == title && first_tag(base) == tag && (best.empty() || base.size() < best.size())) best=base;
     }
+    /* 0.5.1 (round 105): else the same title without subtitles, same first
+       region tag ("Vampire Savior - The Lord of Vampire (Japan)" ->
+       "Vampire Savior (Japan)"), shortest name first */
+    if(!best.empty()) return best;
+    const std::string main=main_title(title);
+    for(const auto &f : files) {
+        if(f.size() < 5 || lower(f.substr(f.size() - 4)) != ".png") continue;
+        const std::string base=f.substr(0, f.size() - 4);
+        if(main_title(title_of(base)) == main && first_tag(base) == tag && (best.empty() || base.size() < best.size())) best=base;
+    }
     return best;
+}
+
+/* 101: some thumbnails are git symbolic links to another file ("DecAthlete
+   (USA).png" -> "Decathlete (USA).png"); the raw server sends the link's
+   text, the target path relative to Named_Boxarts. Returns the target's
+   path from the repository root, or empty when the body is not a link. */
+std::string CoverFetch::link_target(const std::vector<uint8_t> &body) {
+    if(body.empty() || body.size() > 512) return {};
+    std::string t(body.begin(), body.end());
+    while(!t.empty() && (t.back() == '\n' || t.back() == '\r')) t.pop_back();
+    if(t.size() < 5 || lower(t.substr(t.size() - 4)) != ".png" || t[0] == '/') return {};
+    for(const unsigned char ch : t) if(ch < 0x20) return {};
+    std::vector<std::string> parts{"Named_Boxarts"};
+    size_t at=0;
+    while(at <= t.size()) {
+        const size_t e=t.find('/', at);
+        const std::string seg=t.substr(at, e == std::string::npos ? std::string::npos : e - at);
+        if(seg == "..") {if(parts.empty()) return {};parts.pop_back();}
+        else if(!seg.empty() && seg != ".") parts.push_back(seg);
+        if(e == std::string::npos) break;
+        at=e + 1;
+    }
+    if(parts.size() < 2) return {};
+    std::string out;
+    for(size_t i=0;i < parts.size();++i) out+=(i ? "/" : "") + parts[i];
+    return out;
+}
+
+/* a GET that follows up to three thumbnail links */
+int CoverFetch::get_cover(Https &https, const std::string &url, std::vector<uint8_t> &png) {
+    int status=https.get(url, png, 8u << 20, &cancel_);
+    for(int hop=0;hop < 3 && status == 200 && !is_png(png);++hop) {
+        const std::string target=link_target(png);
+        if(target.empty()) break;
+        std::string escaped;
+        size_t at=0;
+        while(true) {
+            const size_t e=target.find('/', at);
+            escaped+=url_escape(target.substr(at, e == std::string::npos ? std::string::npos : e - at));
+            if(e == std::string::npos) break;
+            escaped+='/';at=e + 1;
+        }
+        status=https.get(std::string(repo_url) + escaped, png, 8u << 20, &cancel_);
+    }
+    return status;
 }
 
 bool CoverFetch::load_index(Https &https) {
@@ -99,12 +162,12 @@ void CoverFetch::run(Https &https) {
     int network_errors=0;
     for(const auto &name : names_) {
         if(cancel_) break;
-        int status=https.get(url_for(name), png, 8u << 20, &cancel_);
+        int status=get_cover(https, url_for(name), png);
         if(status == 404 && load_index(https)) {
             const std::string other=best_match(name, index_);
-            if(!other.empty()) status=https.get(std::string(base_url) + url_escape(other) + ".png", png, 8u << 20, &cancel_);
+            if(!other.empty()) status=get_cover(https, std::string(base_url) + url_escape(other) + ".png", png);
         }
-        if(status == 200 && png.size() > 8 && !std::memcmp(png.data(), "\x89PNG\r\n\x1a\n", 8)) {
+        if(status == 200 && is_png(png)) {
             const std::string path=dir_ + "/" + name + ".png", tmp=path + ".tmp";
             bool ok=false;
             if(FILE *f=std::fopen(tmp.c_str(), "wb")) {
@@ -116,6 +179,8 @@ void CoverFetch::run(Https &https) {
             else {std::remove(tmp.c_str());++failed_;error_="SD write failed";}
         } else if(status == 404) {
             ++missing_;
+        } else if(status == 200) {
+            ++failed_;error_="not a PNG";
         } else {
             ++failed_;
             error_=status < 0 ? https.error() : "HTTP " + std::to_string(status);
